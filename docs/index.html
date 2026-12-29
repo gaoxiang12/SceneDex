@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SceneDex 场景图鉴 · 3D 语义场景地图工作室 · Qwen4 物体详情与编辑</title>
+  <link rel="stylesheet" href="style.css?v=20261229bundle1" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <div class="brand-title">SceneDex 场景图鉴</div>
+        <div class="brand-sub" id="scene-stats">正在加载场景数据...</div>
+      </div>
+      <div class="scene-switcher" id="scene-switcher">
+        <span class="scene-switcher-lbl">场景</span>
+        <select id="scene-select" title="切换已建图的 3D 室内场景"></select>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="btn-group" title="相机视角预设">
+        <button class="tool-btn active" data-cam="dollhouse">全景鸟瞰</button>
+        <button class="tool-btn" data-cam="corner_a">前侧视角</button>
+        <button class="tool-btn" data-cam="corner_b">后侧视角</button>
+        <button class="tool-btn" data-cam="eye">室内平视</button>
+        <button class="tool-btn" data-cam="top">顶视平面</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="btn-group" title="建筑墙体显示模式">
+        <span class="group-lbl">墙体</span>
+        <button class="tool-btn active" data-wall="solid">实心</button>
+        <button class="tool-btn" data-wall="translucent">半透明</button>
+        <button class="tool-btn" data-wall="cutaway">剖切</button>
+        <button class="tool-btn" data-wall="hidden">隐藏</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <button class="tool-btn toggle active" id="btn-ground">地面线</button>
+      <button class="tool-btn toggle active" id="btn-labels">3D 标签</button>
+      <button class="tool-btn toggle active" id="btn-obb">包围盒</button>
+      <button class="tool-btn toggle active" id="btn-video">原视频</button>
+      <button type="button" class="tool-btn bundle-btn" id="btn-open-bundle" title="从本地选择或拖入 SceneDex 地图包 (.zip)，纯浏览器本地打开不上传">打开地图包</button>
+      <input type="file" id="bundle-file-input" accept=".zip,application/zip" class="hidden" />
+      <a class="tool-btn upload-link" id="btn-upload-video" href="/upload" title="手机或电脑上传新视频自动建图">上传视频<span class="upload-badge hidden" id="upload-badge">0</span></a>
+      <a class="tool-btn hidden" id="btn-download-bundle" href="/api/bundle.zip" download title="将当前场景打包为便携 .zip，发给对方后拖入在线查看器即可零安装查看">下载地图包</a>
+      <a class="tool-btn accent" id="btn-export-json" href="/api/export" download>导出 JSON</a>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Docked Original Video + Searchable Object & Fixture List -->
+    <aside class="sidebar-left">
+      <section class="video-dock hidden" id="video-dock">
+        <div class="video-dock-header">
+          <div class="video-tabs" id="video-tabs"></div>
+          <div class="video-ctrls">
+            <button type="button" class="video-ctrl-btn" id="btn-video-expand" title="放大预览视频">放大</button>
+            <button type="button" class="video-ctrl-btn" id="btn-video-collapse" title="收起或展开视频">收起</button>
+          </div>
+        </div>
+        <div class="video-frame-wrap" id="video-frame-wrap">
+          <video id="scene-video" controls playsinline preload="metadata"></video>
+        </div>
+      </section>
+
+      <section class="valuation-banner hidden" id="valuation-banner">
+        <div class="val-banner-top">
+          <span class="val-banner-title">整屋动产估值</span>
+          <span class="val-banner-count" id="val-banner-count">0 件</span>
+        </div>
+        <div class="val-banner-main" id="val-banner-range">¥0 – ¥0</div>
+        <div class="val-banner-sub" id="val-banner-sub">中位 ¥0 · 二手参考 ¥0 – ¥0</div>
+      </section>
+
+      <div class="search-wrap">
+        <input id="search-input" type="text" placeholder="搜索物体名称 / 类别 / OCR / 材质..." />
+      </div>
+      <div class="filter-tabs" id="filter-tabs">
+        <button class="tab active" data-filter="all">全部 <span id="cnt-all">0</span></button>
+        <button class="tab" data-filter="objects">Qwen物体 <span id="cnt-obj">0</span></button>
+        <button class="tab" data-filter="fixtures">建筑立面 <span id="cnt-fix">0</span></button>
+        <button class="tab" data-filter="edited">已修改 <span id="cnt-edit">0</span></button>
+      </div>
+      <div class="object-list" id="object-list"></div>
+    </aside>
+
+    <!-- Center 3D Viewport -->
+    <section class="viewport-wrap" id="viewport-wrap">
+      <canvas id="canvas3d"></canvas>
+      <div id="labels-layer" class="labels-layer"></div>
+      <div id="hover-tip" class="hover-tip hidden"></div>
+      <div id="hd-solo-banner" class="hd-solo-banner hidden">
+        <span class="hd-pill">HD 360°</span>
+        <span id="hd-solo-title">正在高清检视物体</span>
+        <button type="button" class="hd-exit-btn" id="btn-hd-exit">退出孤立检视 (Esc)</button>
+      </div>
+      <div id="loading-overlay" class="loading-overlay">
+        <div class="spinner"></div>
+        <div id="loading-text">正在加载 3D 建筑壳体与精细物体网格...</div>
+      </div>
+      <div id="bundle-drop-overlay" class="drop-overlay hidden">
+        <div class="drop-card">
+          <div class="drop-icon">📦</div>
+          <div class="drop-title">松开鼠标打开 SceneDex 地图包 (.zip)</div>
+          <div class="drop-sub">纯浏览器本地解包渲染，文件不会上传到任何服务器</div>
+        </div>
+      </div>
+      <div id="static-welcome-overlay" class="drop-overlay hidden">
+        <div class="drop-card interactive">
+          <div class="drop-icon">🗺️</div>
+          <div class="drop-title">拖入 SceneDex 地图包 (.zip) 开始 3D 漫游</div>
+          <div class="drop-sub">无需安装 Python 或启动本地服务 · 所有文件仅在你的浏览器本地打开</div>
+          <button type="button" class="btn-primary" id="btn-welcome-open">选择本地 .zip 地图包</button>
+        </div>
+      </div>
+      <div class="viewport-hint">
+        <b>WASD</b> 漫游（<code>Q/E</code> 升降 · <code>Shift</code> 加速）· 左键旋转 · 右键平移 · 滚轮缩放 · <b>单击</b> 查看/编辑 · <b>双击</b> 聚焦 · <code>Ctrl+S</code> 保存
+      </div>
+    </section>
+
+    <!-- Right Drawer: Qwen Detail Inspector & Live Editor -->
+    <aside class="sidebar-right" id="inspector">
+      <div class="empty-state" id="empty-state">
+        <div class="empty-icon">◇</div>
+        <h3>点击 3D 场景中的任意物体</h3>
+        <p>可查看 <b>Qwen4-35B-A3B-FP8</b> 生成的细粒度名称、品牌、OCR 文字、材质、内容物、状态与空间关系，并直接在线修改保存到 <code>scene_graph.json</code>。</p>
+        <div class="arch-summary" id="arch-summary"></div>
+      </div>
+
+      <div class="inspector-body hidden" id="inspector-body">
+        <div class="insp-header">
+          <div class="insp-photo-card">
+            <div class="insp-photo-bar">
+              <div class="insp-photo-tabs">
+                <button type="button" class="photo-mode-btn active" data-pmode="crop">实拍特写</button>
+                <button type="button" class="photo-mode-btn" data-pmode="frame">原图全景</button>
+              </div>
+              <button type="button" class="photo-zoom-btn" id="btn-open-lightbox" title="放大查看高清原图与多视角实拍">放大看原图</button>
+            </div>
+            <div class="insp-thumb-wrap" id="insp-thumb-wrap" title="点击放大查看高清实拍大图">
+              <img id="insp-thumb" alt="Object preview" />
+              <div class="insp-photo-badge" id="insp-photo-count">点击放大</div>
+            </div>
+            <div class="insp-photo-strip hidden" id="insp-photo-strip"></div>
+          </div>
+          <div class="insp-meta">
+            <div class="insp-id-row">
+              <span class="insp-id" id="insp-id"></span>
+              <span class="badge" id="insp-source"></span>
+            </div>
+            <div class="insp-dims" id="insp-dims"></div>
+            <div class="insp-quick-btns">
+              <button type="button" class="mini-btn" id="btn-focus">聚焦视角</button>
+              <button type="button" class="mini-btn hd-btn" id="btn-hd-solo" title="孤立放大 360° 检视该物体的高清 UV 贴图与完整网格 (快捷键 H)">HD 孤立检视</button>
+              <button type="button" class="mini-btn hidden" id="btn-seek-video" title="跳转到原视频中该物体出现的画面">实拍画面</button>
+              <button type="button" class="mini-btn warn hidden" id="btn-reset">恢复 Qwen 原始标注</button>
+            </div>
+          </div>
+        </div>
+
+        <form id="edit-form" class="edit-form" autocomplete="off">
+          <section class="val-card" id="val-card">
+            <div class="val-card-head">
+              <div class="val-card-title-row">
+                <span class="val-card-title">产品价值估计</span>
+                <span class="val-tier-badge" id="val-tier-badge">未估值</span>
+              </div>
+              <div class="val-head-btns">
+                <button type="button" class="mini-btn val-reval-btn" id="btn-revalue-price" title="按当前名称/品牌/描述与3D尺寸重新估算离线价值">
+                  离线重估
+                </button>
+                <button type="button" class="btn-web-search" id="btn-search-price" title="联网检索京东/什么值得买/宜家等实时参考价">
+                  联网搜价
+                </button>
+              </div>
+            </div>
+
+            <div class="val-stale-hint hidden" id="val-stale-hint">
+              检测到名称/品类/描述已修改，点击底部「保存修改」将自动重新估算离线价值
+            </div>
+
+            <div class="val-price-hero" id="val-price-hero">
+              <div class="val-price-main" id="val-price-main">暂无离线估值</div>
+              <div class="val-price-sub" id="val-price-sub">点击右上角「联网搜价」检索网上实时价格，或手动录入</div>
+            </div>
+
+            <div class="val-badges" id="val-badges"></div>
+            <div class="val-rationale hidden" id="val-rationale"></div>
+
+            <div class="val-search-box" id="val-search-box">
+              <div class="val-search-row">
+                <input type="text" id="price-query-input" placeholder="输入关键词联网查价（如：Bambu Lab X1 Carbon）" />
+                <button type="button" class="mini-btn val-go-btn" id="btn-search-price-go">搜网上价</button>
+              </div>
+              <div class="val-search-status hidden" id="val-search-status"></div>
+              <div class="val-search-results hidden" id="val-search-results"></div>
+            </div>
+
+            <div class="val-saved-cands hidden" id="val-saved-cands"></div>
+
+            <details class="val-edit-details" id="val-edit-details">
+              <summary>手动微调价格区间（随「保存修改」写入 scene_graph.json）</summary>
+              <div class="val-edit-grid">
+                <label>
+                  <span>全新最低 (¥)</span>
+                  <input type="number" step="1" min="0" name="price_low" placeholder="最低" />
+                </label>
+                <label>
+                  <span>全新中位 (¥)</span>
+                  <input type="number" step="1" min="0" name="price_median" placeholder="中位" />
+                </label>
+                <label>
+                  <span>全新最高 (¥)</span>
+                  <input type="number" step="1" min="0" name="price_high" placeholder="最高" />
+                </label>
+              </div>
+              <div class="form-row two-col val-edit-subrow">
+                <label>
+                  <span>二手最低 (¥)</span>
+                  <input type="number" step="1" min="0" name="price_resale_low" placeholder="二手低" />
+                </label>
+                <label>
+                  <span>二手最高 (¥)</span>
+                  <input type="number" step="1" min="0" name="price_resale_high" placeholder="二手高" />
+                </label>
+              </div>
+              <div class="form-row two-col val-edit-subrow">
+                <label>
+                  <span>估价层级</span>
+                  <select name="price_tier">
+                    <option value="vlm_prior">无牌外观先验</option>
+                    <option value="brand_category_prior">品牌+品类先验</option>
+                    <option value="exact_sku">联网/精确型号</option>
+                    <option value="visual_similar">相似款参考</option>
+                    <option value="negligible_or_packaging">包装/海报/低值件</option>
+                    <option value="non_retail_fixture">固定硬装(不计动产)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>资产大类</span>
+                  <select name="price_asset_class">
+                    <option value="electronics">数码电子</option>
+                    <option value="appliance">家用电器</option>
+                    <option value="furniture">家具家居</option>
+                    <option value="equipment">专业设备</option>
+                    <option value="decor">软装装饰</option>
+                    <option value="daily_goods">日用百货</option>
+                    <option value="fixture">固定硬装</option>
+                    <option value="packaging_or_waste">包装/杂物</option>
+                    <option value="other">其他</option>
+                  </select>
+                </label>
+              </div>
+              <label class="val-edit-subrow">
+                <span>估价依据说明</span>
+                <textarea name="price_rationale" rows="2" placeholder="简述估价理由或参考来源..."></textarea>
+              </label>
+            </details>
+          </section>
+
+          <div class="form-row two-col">
+            <label>
+              <span>中文名称</span>
+              <input type="text" name="name_zh" />
+            </label>
+            <label>
+              <span>类别 (Category)</span>
+              <input type="text" name="category" required />
+            </label>
+          </div>
+
+          <label>
+            <span>英文细粒度名称 (Fine-grained Name)</span>
+            <input type="text" name="fine_grained_name" required />
+          </label>
+
+          <div class="form-row two-col">
+            <label>
+              <span>品牌 (Brand)</span>
+              <input type="text" name="brand" placeholder="未识别 (留空为 null)" />
+            </label>
+            <label>
+              <span>可移动性 (Mobility)</span>
+              <select name="mobility">
+                <option value="static">static（固定建筑/安装件）</option>
+                <option value="semi_static">semi_static（大型家具/家电）</option>
+                <option value="dynamic">dynamic（可随手移动物品）</option>
+              </select>
+            </label>
+          </div>
+
+          <label>
+            <span>OCR 识别文字（多个请用逗号分隔）</span>
+            <input type="text" name="ocr_text" placeholder="如：SECURITY, Charlie Chaplin" />
+          </label>
+
+          <div class="form-row two-col">
+            <label>
+              <span>颜色（逗号分隔）</span>
+              <input type="text" name="color" />
+            </label>
+            <label>
+              <span>材质 (Material)</span>
+              <input type="text" name="material" />
+            </label>
+          </div>
+
+          <label>
+            <span>内容物 / 屏幕画面 (Contents)</span>
+            <input type="text" name="contents" placeholder="如：顶部的木碗、下层装饰碗、壁炉画面..." />
+          </label>
+
+          <label>
+            <span>当前物理状态 (State)</span>
+            <input type="text" name="state" />
+          </label>
+
+          <label>
+            <span>尺寸与容量估算 (Volume / Spec)</span>
+            <input type="text" name="volume_estimate" />
+          </label>
+
+          <label>
+            <span>3D 空间位置关系 (Spatial Relation)</span>
+            <input type="text" name="spatial_relation" />
+          </label>
+
+          <label>
+            <span>中文细粒度描述</span>
+            <textarea name="description_zh" rows="3"></textarea>
+          </label>
+
+          <label>
+            <span>英文详细描述 (Description)</span>
+            <textarea name="description" rows="3"></textarea>
+          </label>
+
+          <div class="form-actions">
+            <div class="dirty-indicator" id="dirty-indicator"></div>
+            <div class="action-btns">
+              <button type="button" class="btn-danger" id="btn-delete" title="若为误检可从场景图中移除">移除物体</button>
+              <button type="submit" class="btn-primary" id="btn-save">保存修改</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Full-size Real Photo Lightbox Modal -->
+  <div id="photo-lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-card">
+      <div class="lightbox-header">
+        <div class="lightbox-title-wrap">
+          <div class="lightbox-title" id="lb-title">实拍大图</div>
+          <div class="lightbox-sub" id="lb-sub"></div>
+        </div>
+        <div class="lightbox-controls">
+          <div class="btn-group">
+            <button type="button" class="tool-btn active" data-lb-mode="crop">特写大图</button>
+            <button type="button" class="tool-btn" data-lb-mode="frame">原图全景（带框）</button>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="tool-btn active" data-lb-zoom="1">100%</button>
+            <button type="button" class="tool-btn" data-lb-zoom="1.5">150%</button>
+            <button type="button" class="tool-btn" data-lb-zoom="2.2">220%</button>
+            <button type="button" class="tool-btn" data-lb-zoom="3">300%</button>
+          </div>
+          <button type="button" class="tool-btn" id="btn-lb-close">关闭 (Esc)</button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lb-stage">
+        <img id="lb-img" alt="Full resolution real photo" />
+      </div>
+      <div class="lightbox-strip hidden" id="lb-strip"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="app.js?v=20261229bundle1"></script>
+</body>
+</html>

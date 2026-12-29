@@ -22,15 +22,23 @@ from scenedex.schema import OBB3D, ObjectInstance, ObjectProfile
 # Canonical semantic compatibility groups so viewpoint-induced synonym flips
 # (e.g., sofa <-> armchair, mug <-> cup) merge cleanly without swallowing small objects.
 LABEL_TO_GROUP: dict[str, str] = {
+    "bed": "bed",
+    "mattress": "bed",
     "sofa": "seating_sofa",
     "armchair": "seating_sofa",
     "chair": "seating_chair",
+    "office chair": "seating_chair",
     "stool": "seating_chair",
+    "bench": "seating_chair",
+    "ottoman": "seating_chair",
     "dining table": "table",
     "coffee table": "table",
     "side table": "table",
     "table": "table",
     "desk": "table",
+    "nightstand": "storage",
+    "dresser": "storage",
+    "wardrobe": "storage",
     "cabinet": "storage",
     "drawer": "storage",
     "shelf": "storage",
@@ -38,6 +46,10 @@ LABEL_TO_GROUP: dict[str, str] = {
     "tv": "screen",
     "monitor": "screen",
     "laptop": "laptop",
+    "computer": "electronics",
+    "keyboard": "electronics",
+    "bathtub": "bathroom",
+    "toilet": "bathroom",
     "oven": "kitchen_appliance_large",
     "stove": "kitchen_appliance_large",
     "dishwasher": "kitchen_appliance_large",
@@ -872,14 +884,16 @@ def _extract_object_submesh(
                         parts.sort(key=lambda m: len(m.faces), reverse=True)
                         max_f = len(parts[0].faces)
                         kept_parts = [p for p in parts if len(p.faces) >= max(20, int(0.15 * max_f))]
-                        sub = trimesh.util.concatenate(kept_parts)
-                    # Color vertices directly from our high-res multi-view RGB point cloud
-                    sv = np.asarray(sub.vertices, dtype=np.float64)
-                    _, c_idx = obj_tree.query(sv, k=1)
-                    rgba = np.full((len(sv), 4), 255, dtype=np.uint8)
-                    rgba[:, :3] = colors_rgb[c_idx]
-                    sub.visual.vertex_colors = rgba
-                    return sub
+                        if kept_parts:
+                            sub = trimesh.util.concatenate(kept_parts)
+                    if len(sub.faces) >= 12:
+                        # Color vertices directly from our high-res multi-view RGB point cloud
+                        sv = np.asarray(sub.vertices, dtype=np.float64)
+                        _, c_idx = obj_tree.query(sv, k=1)
+                        rgba = np.full((len(sv), 4), 255, dtype=np.uint8)
+                        rgba[:, :3] = colors_rgb[c_idx]
+                        sub.visual.vertex_colors = rgba
+                        return sub
 
     # Fallback: build a clean colored voxelized surface mesh from the multi-view point cloud
     if len(points_w) < 20:

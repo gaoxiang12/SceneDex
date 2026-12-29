@@ -6,6 +6,13 @@
 
 ---
 
+## 在线 3D 场景图鉴体验（零安装 · GitHub Pages）
+
+- 🌐 **[在线交互式 3D Demo（GitHub Pages）](https://gaoxiang12.github.io/SceneDex/)**：无需安装环境，直接在浏览器中 360° 漫游重建场景、查看 Qwen4 细粒度物体档案与整屋估值、联动回放原始实拍视频；同时支持点击顶部 **「打开地图包」** 或直接**拖拽本地 `.zip` 地图包**到网页零安装离线查看（纯浏览器本地解包，文件不上传）。
+- 📱 **[提交你的手机视频免费试建](https://github.com/gaoxiang12/SceneDex/issues/new?template=video_reconstruction_request.yml)**：提交一段 20–60 秒手机扫描视频链接，我们在本地 GPU 完成重建后回复便携 `.zip` 地图包，拖入上方在线查看器即可立即浏览。
+
+---
+
 ## 完整流水线演示（Pipeline Demo）
 
 [![SceneDex 完整流水线演示](demo/pipeline_demo_preview.gif)](https://github.com/gaoxiang12/SceneDex/releases/download/demo-v1/scenedex_pipeline_demo.mp4)
@@ -237,7 +244,44 @@ uv run python scripts/run_stage5.py \
 
 ### 工作流二：手机纯视觉视频扫描（无需深度相机）
 
-只需要用手机拍摄一段环视或货架/桌面扫描视频（MP4 / MOV），即可直接执行开放词汇实例分割、跨帧光流跟踪与 3D 闭环关联：
+#### 方式 A：通过 Web 上传页面一键自动建图（最快捷 · 支持手机浏览器）
+
+启动多场景 3D 工作室与上传服务（默认同时开启分片上传、SQLite 任务队列与自动空闲 GPU 调度 Worker）：
+
+```bash
+uv run python scripts/serve_map_viewer.py \
+  --results-dir result \
+  --jobs-dir result/web_jobs \
+  --host 0.0.0.0 \
+  --port 8090
+```
+
+- 在手机或电脑浏览器打开 **`http://localhost:8090/upload`**（或在 3D 工作室顶栏点击 **「上传视频」**）；
+- 选择手机拍摄的扫描视频（支持 MP4 / MOV / WebM，自动矫正手机旋转方向，12 MB 分片上传，兼容 Cloudflare Tunnel 等反代限额）；
+- 选择场景类型（`室内房间` / `桌面物体` / `货架商品`），提交后后台自动分配空闲 GPU 运行**与 ARKitScenes 完全统一的精细建图流水线**（无快速简版、无孔洞 TSDF 网格）：**DA3-LARGE-1.1 深度与位姿 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF → SigLIP 2 五门控 QA + 原生分辨率高清 UV 贴图烘焙 → Qwen 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与 2D 平面蓝图**；
+- 建图完成后页面实时更新，点击 **「进入 3D 场景图鉴」** 即可直接漫游、联动查看原视频并在线编辑物体档案。
+- 若需公网对外开放，可追加 `--access-code <口令> --max-upload-mb 300 --gpu-ids 1 3` 限制访问与显存占用。
+
+#### 方式 B：命令行直接运行统一精细建图流水线（支持手机视频 / ARKitScenes / TUM RGB-D）
+
+```bash
+# 手机视频一键统一精细重建（与 ARKitScenes 共享同一套 Stage 2 → 4 → 3 → 5 流水线）
+uv run python scripts/run_pipeline.py \
+  --input data/my_phone/your_scan.mp4 \
+  --input-type phone_video \
+  --scene-id my_room_01 \
+  --title "客厅扫描" \
+  --scene-type indoor
+
+# ARKitScenes 同样可直接走同一入口
+uv run python scripts/run_pipeline.py \
+  --input data/arkitscenes/Validation/42446540 \
+  --input-type arkitscenes \
+  --scene-id 42446540 \
+  --scene-type indoor
+```
+
+如需对高密度货架视频执行逐帧光流跟踪与 3D 闭环：
 
 ```bash
 uv run python scripts/track_video_instances.py \
@@ -274,7 +318,23 @@ uv run python scripts/serve_map_viewer.py \
 - **自由漫游与视角预设**：左键旋转、右键平移、滚轮缩放、双击物体自动聚焦，支持一键切换「全景鸟瞰 / 厨房立面 / 客厅沙发 / 电视墙 / 顶视平面」；
 - **图层与墙体控制**：支持墙体「实心 / 半透明 / 剖切 / 隐藏」四种显示模式，独立开关地面线、3D 标签与包围盒；
 - **即时搜索与筛选**：按中英文名称、类别、品牌、OCR 文字或材质实时过滤左侧列表，支持按「全部 / Qwen 物体 / 建筑立面 / 已修改」分组查看；
-- **在线编辑与持久化**：单击任意 3D 物体即可在右侧面板查看多视角缩略图与完整 Qwen 档案，直接修改并按 `Ctrl+S` 持久化写入 `scene_graph.json`；支持**一键恢复 Qwen 原始标注**、**移除误检物体**（自动备份至 metadata）以及**导出 JSON**。
+- **在线编辑与持久化**：单击任意 3D 物体即可在右侧面板查看多视角缩略图与完整 Qwen 档案，直接修改并按 `Ctrl+S` 持久化写入 `scene_graph.json`；支持**一键恢复 Qwen 原始标注**、**移除误检物体**（自动备份至 metadata）、**下载便携 `.zip` 地图包**以及**导出 JSON**。
+
+### 1b. 便携 `.zip` 地图包与静态 GitHub Pages 构建
+
+可将任意已重建的 Stage 5 场景打包为便携 `.zip` 发给他人（对方拖入 [GitHub Pages 在线查看器](https://gaoxiang12.github.io/SceneDex/) 即可零安装离线 3D 浏览，解压后也可直接供 Python `SceneMap.load(...)` 加载）：
+
+```bash
+# 打包单个场景为便携 .zip 地图包
+uv run python scripts/export_scene_bundle.py \
+  --stage5-dir result/stage5_phone_demo_155447 \
+  --out result/bundles/scenedex_phone_demo_155447.zip
+
+# 构建包含精选 Demo 与离线 .zip 查看器的静态站点（docs/）
+uv run python scripts/build_gh_pages.py \
+  --out-dir docs \
+  --scenes result/stage5_47895341 result/stage5_42446540
+```
 
 ### 2. Viser 3D 实例地图浏览器（支持点云 / Mesh / 3DGS）
 

@@ -60,6 +60,55 @@ class OBB3D(BaseModel):
         return (local @ self.rotation_matrix().T) + self.center_array()[None, :]
 
 
+class PriceMatchCandidate(BaseModel):
+    """A reference product candidate matched during valuation (online or catalog)."""
+
+    title: str
+    price: float
+    currency: str = "CNY"
+    url: str | None = None
+    source: str | None = None
+    visual_sim: float | None = None
+
+
+class PriceEstimate(BaseModel):
+    """Structured retail replacement & depreciated asset valuation for a 3D object."""
+
+    currency: str = "CNY"
+    replacement_low: float | None = None
+    replacement_high: float | None = None
+    replacement_median: float | None = None
+    resale_low: float | None = None
+    resale_high: float | None = None
+    pricing_tier: Literal[
+        "exact_sku",
+        "visual_similar",
+        "brand_category_prior",
+        "vlm_prior",
+        "non_retail_fixture",
+        "negligible_or_packaging",
+    ] = "vlm_prior"
+    asset_class: Literal[
+        "electronics",
+        "appliance",
+        "furniture",
+        "equipment",
+        "decor",
+        "daily_goods",
+        "fixture",
+        "packaging_or_waste",
+        "other",
+    ] = "other"
+    confidence: float = 0.0
+    brand_verified: str | None = None
+    model_hint: str | None = None
+    size_spec_used: str | None = None
+    condition_grade: Literal["new_like", "good_used", "worn", "unknown"] = "unknown"
+    matched_candidates: list[PriceMatchCandidate] = Field(default_factory=list)
+    rationale: str | None = None
+    model: str | None = None
+
+
 class ObjectProfile(BaseModel):
     """Fine-grained semantic profile of an object instance (e.g. from Qwen3-VL or GT)."""
 
@@ -77,6 +126,7 @@ class ObjectProfile(BaseModel):
     front_view_image_index: int | None = None
     confidence: float = 1.0
     source: str = "gt"
+    price_estimate: PriceEstimate | None = None
 
 
 class ObjectInstance(BaseModel):

@@ -1,0 +1,38 @@
+{
+  "mode": "static",
+  "default_scene_id": "47895341",
+  "submit_url": "https://github.com/gaoxiang12/SceneDex/issues/new?template=video_reconstruction_request.yml",
+  "submit_label": "提交视频试建",
+  "scenes": [
+    {
+      "scene_id": "47895341",
+      "title": "47895341",
+      "source_type": "arkitscenes",
+      "label": "47895341 · 卧室/书房 · 21.3 m² (26件 · ≈¥17,245)",
+      "room_type_zh": "卧室/书房",
+      "area_m2": 21.33,
+      "num_objects": 26,
+      "num_walls": 6,
+      "has_source_video": true,
+      "has_ar_video": false,
+      "path": "demos/47895341",
+      "payload_url": "demos/47895341/scene_payload.json",
+      "size_mb": 46.31
+    },
+    {
+      "scene_id": "42446540",
+      "title": "42446540",
+      "source_type": "arkitscenes",
+      "label": "42446540 · 客餐厅/厨房 · 27.4 m² (43件)",
+      "room_type_zh": "客餐厅/厨房",
+      "area_m2": 27.39,
+      "num_objects": 43,
+      "num_walls": 8,
+      "has_source_video": true,
+      "has_ar_video": false,
+      "path": "demos/42446540",
+      "payload_url": "demos/42446540/scene_payload.json",
+      "size_mb": 39.1
+    }
+  ]
+}

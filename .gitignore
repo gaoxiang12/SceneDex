@@ -17,6 +17,7 @@ playground/
 .cache/
 *.ply
 *.glb
+!docs/demos/**/*.glb
 *.obj
 *.zip
 *.tar.gz

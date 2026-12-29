@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>SceneDex 场景图鉴 · 手机视频上传与 3D 建图工作台</title>
+  <style>
+    :root {
+      --bg: #f6f1e9;
+      --panel: #fffcf7;
+      --panel-2: #f4ece0;
+      --panel-soft: #f9f5ee;
+      --border: #e5dac8;
+      --border-hi: #d1bfa4;
+      --text: #2b241d;
+      --text-strong: #1c1611;
+      --muted: #736556;
+      --accent: #c26a2d;
+      --accent-hover: #a8551f;
+      --accent-bg: rgba(194, 106, 45, 0.12);
+      --sage: #2f7d57;
+      --sage-bg: rgba(47, 125, 87, 0.13);
+      --amber: #b45309;
+      --amber-bg: rgba(217, 119, 6, 0.14);
+      --danger: #c2413b;
+      --danger-bg: rgba(194, 65, 59, 0.10);
+      --shadow-sm: 0 2px 10px rgba(62, 46, 28, 0.07);
+      --shadow-md: 0 10px 28px rgba(62, 46, 28, 0.11);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(255, 252, 247, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: inherit; }
+    .brand-dot {
+      width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+      background: radial-gradient(circle at 35% 35%, #f59e0b 0%, #c26a2d 75%);
+      box-shadow: 0 0 10px rgba(194, 106, 45, 0.45);
+    }
+    .brand-title { font-weight: 700; font-size: 17px; color: var(--text-strong); line-height: 1.2; }
+    .brand-sub { font-size: 12.5px; color: var(--muted); }
+    .nav-btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 14px; border-radius: 9px; text-decoration: none;
+      background: var(--panel-soft); border: 1px solid var(--border-hi);
+      color: var(--text-strong); font-weight: 600; font-size: 14px; transition: 0.15s;
+    }
+    .nav-btn:hover { background: var(--panel-2); border-color: var(--accent); color: var(--accent); }
+
+    .container {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 20px 16px 56px;
+      display: flex; flex-direction: column; gap: 22px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 16px 20px;
+      background: var(--panel-soft);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .card-head h2 { margin: 0; font-size: 17px; color: var(--text-strong); }
+    .card-head .sub { font-size: 13px; color: var(--muted); }
+    .card-body { padding: 20px; }
+
+    /* Dropzone */
+    .dropzone {
+      position: relative;
+      border: 2px dashed var(--border-hi);
+      border-radius: 14px;
+      background: var(--panel-soft);
+      padding: 26px 18px;
+      text-align: center;
+      cursor: pointer;
+      transition: 0.18s ease;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: var(--accent);
+      background: #fdf6ec;
+    }
+    .dropzone input[type="file"] {
+      position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%;
+    }
+    .dz-icon { font-size: 34px; margin-bottom: 6px; }
+    .dz-title { font-weight: 700; font-size: 16px; color: var(--text-strong); }
+    .dz-hint { font-size: 13.5px; color: var(--muted); margin-top: 4px; }
+
+    .file-preview {
+      margin-top: 14px;
+      display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+      padding: 12px 14px; border-radius: 12px;
+      background: var(--panel-soft); border: 1px solid var(--border);
+    }
+    .file-preview video {
+      width: 140px; height: 92px; border-radius: 8px; object-fit: cover; background: #1c1611;
+      flex-shrink: 0;
+    }
+    .file-meta { flex: 1; min-width: 180px; }
+    .file-meta .fname { font-weight: 700; color: var(--text-strong); word-break: break-all; }
+    .file-meta .fsize { font-size: 13px; color: var(--muted); margin-top: 2px; }
+
+    /* Form Controls */
+    .form-grid {
+      margin-top: 18px;
+      display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+    }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-size: 13.5px; font-weight: 600; color: var(--muted); }
+    .field input[type="text"], .field input[type="password"] {
+      width: 100%; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--border-hi); background: #fff;
+      color: var(--text-strong); font-size: 15px; font-family: inherit; outline: none;
+    }
+    .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(194, 106, 45, 0.14); }
+
+    .seg-group { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .seg-group.two { grid-template-columns: repeat(2, 1fr); }
+    .seg-btn {
+      padding: 10px 10px; border-radius: 10px; text-align: center;
+      border: 1.5px solid var(--border); background: var(--panel-soft);
+      color: var(--text); font-family: inherit; font-size: 14px; font-weight: 600;
+      cursor: pointer; transition: 0.14s;
+    }
+    .seg-btn small { display: block; font-size: 11.5px; font-weight: 400; color: var(--muted); margin-top: 2px; }
+    .seg-btn.active {
+      background: var(--accent-bg); border-color: var(--accent); color: var(--accent);
+      box-shadow: 0 2px 8px rgba(194, 106, 45, 0.14);
+    }
+
+    .tips {
+      margin-top: 16px;
+      padding: 11px 14px; border-radius: 10px;
+      background: #fbf5eb; border: 1px solid #eadcc6;
+      font-size: 13px; color: var(--muted);
+    }
+    .tips summary { cursor: pointer; font-weight: 600; color: var(--text); }
+    .tips ul { margin: 8px 0 2px; padding-left: 18px; }
+    .tips li { margin: 3px 0; }
+
+    .submit-row {
+      margin-top: 18px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    }
+    .btn-primary {
+      flex: 1; min-width: 220px;
+      background: linear-gradient(135deg, #d47734, #b5581f); color: #fffaf5;
+      border: none; border-radius: 11px; padding: 13px 22px;
+      font-size: 16px; font-weight: 700; font-family: inherit; cursor: pointer;
+      box-shadow: 0 4px 14px rgba(181, 88, 31, 0.25); transition: 0.15s;
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); transform: translateY(-1px); }
+    .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+
+    .upload-progress { margin-top: 14px; }
+    .progress-bar {
+      height: 10px; border-radius: 99px; background: var(--panel-2); overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .progress-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, #d97706, #c26a2d);
+      transition: width 0.25s ease;
+    }
+    .progress-fill.done { background: linear-gradient(90deg, #2f7d57, #3d9970); }
+    .progress-fill.failed { background: var(--danger); }
+    .progress-text {
+      display: flex; justify-content: space-between; font-size: 13px; color: var(--muted);
+      margin-top: 6px;
+    }
+
+    /* Job List */
+    .job-list { display: flex; flex-direction: column; gap: 14px; }
+    .job-item {
+      border: 1px solid var(--border); border-radius: 13px; background: var(--panel-soft);
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .job-top { display: flex; gap: 14px; align-items: flex-start; }
+    .job-thumb {
+      width: 112px; height: 74px; border-radius: 9px; overflow: hidden; flex-shrink: 0;
+      background: #e9dfd0; border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 24px;
+    }
+    .job-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .job-main { flex: 1; min-width: 0; }
+    .job-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .job-title { font-weight: 700; font-size: 15.5px; color: var(--text-strong); word-break: break-word; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 10px; border-radius: 99px; font-size: 12px; font-weight: 700; white-space: nowrap;
+    }
+    .pill.uploading, .pill.queued { background: var(--amber-bg); color: var(--amber); }
+    .pill.running { background: var(--accent-bg); color: var(--accent); }
+    .pill.done { background: var(--sage-bg); color: var(--sage); }
+    .pill.failed { background: var(--danger-bg); color: var(--danger); }
+    .job-meta { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+    .job-msg { font-size: 13.5px; color: var(--text); margin-top: 6px; }
+    .job-err { font-size: 13px; color: var(--danger); margin-top: 5px; background: var(--danger-bg); padding: 6px 10px; border-radius: 7px; }
+
+    .job-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn-sm {
+      display: inline-flex; align-items: center; gap: 5px; text-decoration: none;
+      padding: 7px 13px; border-radius: 8px; font-size: 13.5px; font-weight: 600; font-family: inherit;
+      cursor: pointer; border: 1px solid var(--border-hi); background: #fff; color: var(--text);
+      transition: 0.14s;
+    }
+    .btn-sm:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-sm.open {
+      background: linear-gradient(135deg, #2f7d57, #236345); border-color: transparent; color: #fff;
+      box-shadow: 0 2px 8px rgba(47, 125, 87, 0.25);
+    }
+    .btn-sm.open:hover { filter: brightness(1.08); color: #fff; }
+    .btn-sm.danger { color: var(--danger); border-color: rgba(194, 65, 59, 0.35); background: #fff9f9; }
+    .btn-sm.danger:hover { background: var(--danger-bg); }
+
+    .log-box {
+      background: #211b15; color: #ede2d4; border-radius: 9px; padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      line-height: 1.5; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+    }
+
+    /* Ready scenes grid */
+    .scenes-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px;
+    }
+    .scene-card {
+      display: flex; flex-direction: column; gap: 5px;
+      padding: 13px 15px; border-radius: 12px; text-decoration: none;
+      background: var(--panel-soft); border: 1px solid var(--border); color: inherit;
+      transition: 0.15s;
+    }
+    .scene-card:hover { border-color: var(--accent); background: #fdf6ec; transform: translateY(-1px); }
+    .scene-card .stitle { font-weight: 700; color: var(--text-strong); font-size: 14.5px; }
+    .scene-card .smeta { font-size: 12.5px; color: var(--muted); }
+
+    .empty { text-align: center; color: var(--muted); padding: 24px 12px; font-size: 14px; }
+    .hidden { display: none !important; }
+    .toast {
+      position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 60;
+      background: #fffcf7; border: 1.5px solid var(--sage); color: var(--sage);
+      padding: 10px 20px; border-radius: 10px; font-size: 14px; font-weight: 600;
+      box-shadow: var(--shadow-md);
+    }
+    .toast.error { border-color: var(--danger); color: var(--danger); background: #fff7f6; }
+
+    @media (max-width: 640px) {
+      .form-grid { grid-template-columns: 1fr; }
+      .seg-group { grid-template-columns: 1fr; }
+      .job-top { flex-direction: column; }
+      .job-thumb { width: 100%; height: 140px; }
+      .card-body { padding: 15px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <div class="brand-dot"></div>
+      <div>
+        <div class="brand-title">SceneDex 场景图鉴 · 视频建图</div>
+        <div class="brand-sub">手机拍视频上传 → 自动 3D 重建与 Qwen 物体图鉴</div>
+      </div>
+    </a>
+    <a class="nav-btn" href="/">← 进入 3D 场景工作室</a>
+  </header>
+
+  <main class="container">
+    <!-- Upload Form Card -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>上传扫描视频</h2>
+          <div class="sub" id="upload-limit-sub">支持手机拍摄的 MP4 / MOV / WebM，自动矫正竖屏/横屏方向</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="dropzone" id="dropzone">
+          <input type="file" id="video-input" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" />
+          <div class="dz-icon">📱🎬</div>
+          <div class="dz-title">点击选择或拍摄视频（也可直接拖拽到此处）</div>
+          <div class="dz-hint">推荐时长 15–60 秒 · 分片断点上传，弱网不丢包</div>
+        </div>
+
+        <div class="file-preview hidden" id="file-preview">
+          <video id="preview-video" muted playsinline controls></video>
+          <div class="file-meta">
+            <div class="fname" id="preview-fname"></div>
+            <div class="fsize" id="preview-fsize"></div>
+          </div>
+          <button type="button" class="btn-sm" id="btn-clear-file">重新选择</button>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="scene-title">场景名称（可选）</label>
+            <input type="text" id="scene-title" placeholder="例如：办公室桌面、客厅全景、茶水间货架" maxlength="48" />
+          </div>
+
+          <div class="field">
+            <label for="extra-prompts">补充关注物体（可选，逗号分隔）</label>
+            <input type="text" id="extra-prompts" placeholder="例如：cola bottle, coffee mug, router" />
+          </div>
+
+          <div class="field full">
+            <label>拍摄场景类型</label>
+            <div class="seg-group" id="scene-type-group">
+              <button type="button" class="seg-btn active" data-type="indoor">
+                🏠 室内房间
+                <small>客厅 / 卧室 / 办公室 / 厨房</small>
+              </button>
+              <button type="button" class="seg-btn" data-type="tabletop">
+                🖥️ 桌面物体
+                <small>工位 / 餐桌 / 杂物近景</small>
+              </button>
+              <button type="button" class="seg-btn" data-type="retail">
+                🛒 货架商品
+                <small>零食架 / 饮料柜 / 货架陈列</small>
+              </button>
+            </div>
+          </div>
+
+          <div class="field full">
+            <label>统一精细建图流水线（与 ARKitScenes 同规格）</label>
+            <div class="tips" style="margin-top:0">
+              <b>全量精细重建（无 TSDF 孔洞）</b>：DA3-LARGE-1.1 位姿深度 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF 精定位 → SigLIP 2 五门控自动 QA → 原生分辨率高清 UV 贴图烘焙 → Qwen 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与平面蓝图。
+            </div>
+          </div>
+
+          <div class="field full hidden" id="access-code-field">
+            <label for="access-code">访问口令</label>
+            <input type="password" id="access-code" placeholder="请输入服务器配置的上传口令" />
+          </div>
+        </div>
+
+        <details class="tips">
+          <summary>💡 拍出高质量 3D 场景图鉴的小贴士（点击展开）</summary>
+          <ul>
+            <li><b>缓慢平稳移动</b>：不要原地猛甩镜头，建议沿弧线或绕房间慢走，让每个物体从至少 2–3 个角度入镜。</li>
+            <li><b>时长控制在 15–60 秒</b>：太短视角覆盖不全，太长上传耗时；1080p 30fps 效果和速度最均衡。</li>
+            <li><b>正面特写有助于 OCR</b>：希望识别饮料品牌、书名或文字时，镜头在正面稍微停顿 0.5–1 秒即可。</li>
+          </ul>
+        </details>
+
+        <div class="submit-row">
+          <button type="button" class="btn-primary" id="btn-submit" disabled>开始上传并自动重建</button>
+        </div>
+
+        <div class="upload-progress hidden" id="upload-progress">
+          <div class="progress-bar"><div class="progress-fill" id="upload-fill"></div></div>
+          <div class="progress-text">
+            <span id="upload-status-text">准备上传...</span>
+            <span id="upload-pct-text">0%</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Jobs Queue Card -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>重建任务队列与进度</h2>
+          <div class="sub" id="jobs-summary">每 2.5 秒自动刷新，重建完成后可直接打开 3D 场景图鉴</div>
+        </div>
+        <button type="button" class="btn-sm" id="btn-refresh-jobs">立即刷新</button>
+      </div>
+      <div class="card-body">
+        <div class="job-list" id="job-list">
+          <div class="empty">正在加载任务队列...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Existing Scenes Card -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>已就绪 3D 场景图鉴</h2>
+          <div class="sub">点击任意场景即可在 3D 工作室中漫游、查看原视频与在线编辑</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="scenes-grid" id="scenes-grid">
+          <div class="empty">正在加载场景列表...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script>
+    const CHUNK_SIZE = 12 * 1024 * 1024; // 12 MB chunks (safe under Cloudflare 100 MB cap)
+    let selectedFile = null;
+    let sceneType = 'indoor';
+    let maxUploadMb = 500;
+    let requiresAccessCode = false;
+    let expandedLogs = new Set();
+    let isUploading = false;
+
+    const dropzone = document.getElementById('dropzone');
+    const videoInput = document.getElementById('video-input');
+    const filePreview = document.getElementById('file-preview');
+    const previewVideo = document.getElementById('preview-video');
+    const previewFname = document.getElementById('preview-fname');
+    const previewFsize = document.getElementById('preview-fsize');
+    const btnClearFile = document.getElementById('btn-clear-file');
+    const btnSubmit = document.getElementById('btn-submit');
+    const uploadProgress = document.getElementById('upload-progress');
+    const uploadFill = document.getElementById('upload-fill');
+    const uploadStatusText = document.getElementById('upload-status-text');
+    const uploadPctText = document.getElementById('upload-pct-text');
+    const jobListEl = document.getElementById('job-list');
+    const scenesGridEl = document.getElementById('scenes-grid');
+    const accessCodeField = document.getElementById('access-code-field');
+    const accessCodeInput = document.getElementById('access-code');
+    const toastEl = document.getElementById('toast');
+
+    let toastTimer = null;
+    function showToast(msg, isError = false) {
+      toastEl.textContent = msg;
+      toastEl.className = isError ? 'toast error' : 'toast';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200);
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function formatMB(bytes) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function getAuthHeaders() {
+      const code = (accessCodeInput.value || localStorage.getItem('scenedex_access_code') || '').trim();
+      return code ? { 'X-Access-Code': code } : {};
+    }
+
+    function setSelectedFile(file) {
+      if (!file) {
+        selectedFile = null;
+        filePreview.classList.add('hidden');
+        if (previewVideo.src) { URL.revokeObjectURL(previewVideo.src); previewVideo.removeAttribute('src'); }
+        btnSubmit.disabled = true;
+        return;
+      }
+      if (file.size > maxUploadMb * 1024 * 1024) {
+        showToast(`视频超过上限 (${maxUploadMb} MB)，请裁剪后重试`, true);
+        return;
+      }
+      selectedFile = file;
+      previewFname.textContent = file.name;
+      previewFsize.textContent = `文件大小：${formatMB(file.size)}`;
+      if (previewVideo.src) URL.revokeObjectURL(previewVideo.src);
+      previewVideo.src = URL.createObjectURL(file);
+      filePreview.classList.remove('hidden');
+      btnSubmit.disabled = isUploading;
+    }
+
+    videoInput.addEventListener('change', () => {
+      if (videoInput.files && videoInput.files[0]) setSelectedFile(videoInput.files[0]);
+    });
+    btnClearFile.addEventListener('click', () => {
+      videoInput.value = '';
+      setSelectedFile(null);
+    });
+    dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) setSelectedFile(e.dataTransfer.files[0]);
+    });
+
+    document.getElementById('scene-type-group').addEventListener('click', e => {
+      const btn = e.target.closest('[data-type]');
+      if (!btn) return;
+      sceneType = btn.dataset.type;
+      document.querySelectorAll('[data-type]').forEach(b => b.classList.toggle('active', b === btn));
+    });
+
+    async function uploadChunkWithRetry(url, blob, headers, retries = 3) {
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+          const resp = await fetch(url, { method: 'PUT', headers, body: blob });
+          if (resp.ok) return await resp.json();
+          const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
+          if (resp.status >= 400 && resp.status < 500) throw new Error(err.error || `HTTP ${resp.status}`);
+        } catch (e) {
+          if (attempt === retries) throw e;
+          await new Promise(r => setTimeout(r, 800 * attempt));
+        }
+      }
+    }
+
+    btnSubmit.addEventListener('click', async () => {
+      if (!selectedFile || isUploading) return;
+      const code = accessCodeInput.value.trim();
+      if (code) localStorage.setItem('scenedex_access_code', code);
+
+      isUploading = true;
+      btnSubmit.disabled = true;
+      uploadProgress.classList.remove('hidden');
+      uploadFill.className = 'progress-fill';
+      uploadFill.style.width = '2%';
+      uploadStatusText.textContent = '正在创建建图任务...';
+      uploadPctText.textContent = '0%';
+
+      try {
+        const createResp = await fetch('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify({
+            filename: selectedFile.name,
+            file_size: selectedFile.size,
+            title: document.getElementById('scene-title').value.trim(),
+            scene_type: sceneType,
+            extra_prompts: document.getElementById('extra-prompts').value.trim(),
+            access_code: code || undefined,
+          }),
+        });
+        const created = await createResp.json();
+        if (!createResp.ok) throw new Error(created.error || `创建任务失败 (HTTP ${createResp.status})`);
+
+        const jobId = created.job.job_id;
+        const total = selectedFile.size;
+        const t0 = performance.now();
+        let offset = 0;
+
+        while (offset < total) {
+          const end = Math.min(total, offset + CHUNK_SIZE);
+          const slice = selectedFile.slice(offset, end);
+          await uploadChunkWithRetry(
+            `/api/jobs/${encodeURIComponent(jobId)}/chunk?offset=${offset}`,
+            slice,
+            { 'Content-Type': 'application/octet-stream', ...getAuthHeaders() },
+          );
+          offset = end;
+          const pct = Math.min(99, Math.round((offset / total) * 100));
+          const elapsed = Math.max(0.1, (performance.now() - t0) / 1000);
+          const speed = (offset / (1024 * 1024) / elapsed).toFixed(1);
+          uploadFill.style.width = `${pct}%`;
+          uploadPctText.textContent = `${pct}%`;
+          uploadStatusText.textContent = `正在上传：${formatMB(offset)} / ${formatMB(total)} (${speed} MB/s)`;
+        }
+
+        uploadStatusText.textContent = '上传完成，正在提交到 GPU 队列...';
+        const finResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/finalize`, {
+          method: 'POST',
+          headers: { ...getAuthHeaders() },
+        });
+        const finData = await finResp.json();
+        if (!finResp.ok) throw new Error(finData.error || '提交任务失败');
+
+        uploadFill.style.width = '100%';
+        uploadFill.classList.add('done');
+        uploadPctText.textContent = '100%';
+        uploadStatusText.textContent = '已进入后台 GPU 自动重建队列！可在下方实时查看进度';
+        showToast('视频上传成功，已开始自动 3D 重建！');
+
+        videoInput.value = '';
+        document.getElementById('scene-title').value = '';
+        setSelectedFile(null);
+        await refreshJobs();
+      } catch (err) {
+        uploadFill.classList.add('failed');
+        uploadStatusText.textContent = `上传失败：${err.message}`;
+        showToast(err.message, true);
+      } finally {
+        isUploading = false;
+        btnSubmit.disabled = !selectedFile;
+      }
+    });
+
+    const STATUS_LABELS = {
+      uploading: '上传中',
+      queued: '排队等待 GPU',
+      running: '正在重建',
+      done: '重建完成',
+      failed: '失败 / 中断',
+    };
+    const TYPE_LABELS = { indoor: '🏠 室内房间', tabletop: '🖥️ 桌面物体', retail: '🛒 货架商品' };
+
+    async function fetchLogInto(jobId, preEl) {
+      try {
+        const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        if (!resp.ok) return;
+        const j = await resp.json();
+        preEl.textContent = j.log_tail || '（暂无日志输出）';
+        preEl.scrollTop = preEl.scrollHeight;
+      } catch (_) {}
+    }
+
+    function renderJobs(jobs) {
+      if (!jobs || jobs.length === 0) {
+        jobListEl.innerHTML = '<div class="empty">还没有上传任务，快拍一段 20–40 秒的视频上传试试吧！</div>';
+        return;
+      }
+      jobListEl.innerHTML = '';
+      for (const j of jobs) {
+        const item = document.createElement('div');
+        item.className = 'job-item';
+        const stText = j.status === 'running' && j.gpu_id != null
+          ? `正在重建 · GPU ${j.gpu_id}`
+          : (STATUS_LABELS[j.status] || j.status);
+        const typeTxt = TYPE_LABELS[j.scene_type] || j.scene_type;
+        const modeTxt = '统一精细建图';
+        const sizeTxt = j.file_size ? formatMB(j.file_size) : '—';
+        const fillCls = j.status === 'done' ? 'done' : (j.status === 'failed' ? 'failed' : '');
+        const pct = Math.max(0, Math.min(100, Number(j.progress || 0)));
+
+        item.innerHTML = `
+          <div class="job-top">
+            <div class="job-thumb">
+              ${j.preview_url ? `<img src="${escapeHtml(j.preview_url)}" alt="preview" />` : '🎥'}
+            </div>
+            <div class="job-main">
+              <div class="job-title-row">
+                <div class="job-title">${escapeHtml(j.title)}</div>
+                <span class="pill ${escapeHtml(j.status)}">${escapeHtml(stText)}</span>
+              </div>
+              <div class="job-meta">${escapeHtml(typeTxt)} · ${modeTxt} · ${sizeTxt} · 场景ID: <code>${escapeHtml(j.scene_id)}</code></div>
+              <div class="job-msg">${escapeHtml(j.message || '')}</div>
+              ${j.error ? `<div class="job-err">${escapeHtml(j.error)}</div>` : ''}
+            </div>
+          </div>
+          <div>
+            <div class="progress-bar"><div class="progress-fill ${fillCls}" style="width:${pct}%"></div></div>
+            <div class="progress-text">
+              <span>阶段：${escapeHtml(j.stage || j.status)}</span>
+              <span>${pct}%</span>
+            </div>
+          </div>
+          <div class="job-actions">
+            ${j.viewer_url ? `<a class="btn-sm open" href="${escapeHtml(j.viewer_url)}">进入 3D 场景图鉴 →</a>` : ''}
+            ${j.viewer_url ? `<button type="button" class="btn-sm" data-copy="${escapeHtml(j.viewer_url)}">复制链接</button>` : ''}
+            ${j.status === 'failed' ? `<button type="button" class="btn-sm" data-retry="${escapeHtml(j.job_id)}">重试</button>` : ''}
+            <button type="button" class="btn-sm" data-log="${escapeHtml(j.job_id)}">${expandedLogs.has(j.job_id) ? '收起日志' : '查看日志'}</button>
+            <button type="button" class="btn-sm danger" data-del="${escapeHtml(j.job_id)}">删除</button>
+          </div>
+          <pre class="log-box ${expandedLogs.has(j.job_id) ? '' : 'hidden'}" id="log-${escapeHtml(j.job_id)}">正在读取日志...</pre>
+        `;
+
+        item.querySelectorAll('[data-copy]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const fullUrl = new URL(btn.dataset.copy, window.location.origin).toString();
+            navigator.clipboard?.writeText(fullUrl).then(() => showToast('已复制 3D 场景链接')).catch(() => showToast(fullUrl));
+          });
+        });
+        item.querySelectorAll('[data-retry]').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const r = await fetch(`/api/jobs/${encodeURIComponent(btn.dataset.retry)}/retry`, { method: 'POST', headers: getAuthHeaders() });
+            if (r.ok) { showToast('已重新排队运行'); refreshJobs(); }
+            else { const e = await r.json().catch(() => ({})); showToast(e.error || '重试失败', true); }
+          });
+        });
+        item.querySelectorAll('[data-del]').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            if (!window.confirm('确定删除该任务及其重建产物吗？')) return;
+            const r = await fetch(`/api/jobs/${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE', headers: getAuthHeaders() });
+            if (r.ok) { showToast('已删除任务'); refreshJobs(); refreshScenes(); }
+            else { const e = await r.json().catch(() => ({})); showToast(e.error || '删除失败', true); }
+          });
+        });
+        item.querySelectorAll('[data-log]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const jid = btn.dataset.log;
+            const pre = document.getElementById(`log-${jid}`);
+            if (expandedLogs.has(jid)) {
+              expandedLogs.delete(jid);
+              pre.classList.add('hidden');
+              btn.textContent = '查看日志';
+            } else {
+              expandedLogs.add(jid);
+              pre.classList.remove('hidden');
+              btn.textContent = '收起日志';
+              fetchLogInto(jid, pre);
+            }
+          });
+        });
+
+        jobListEl.appendChild(item);
+        if (expandedLogs.has(j.job_id)) {
+          const pre = item.querySelector(`#log-${CSS.escape(j.job_id)}`);
+          if (pre) fetchLogInto(j.job_id, pre);
+        }
+      }
+    }
+
+    let lastDoneCount = -1;
+    async function refreshJobs() {
+      try {
+        const resp = await fetch('/api/jobs');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const jobs = data.jobs || [];
+        renderJobs(jobs);
+        const doneCount = jobs.filter(j => j.status === 'done').length;
+        if (lastDoneCount >= 0 && doneCount > lastDoneCount) {
+          refreshScenes();
+        }
+        lastDoneCount = doneCount;
+      } catch (_) {}
+    }
+
+    async function refreshScenes() {
+      try {
+        const resp = await fetch('/api/scenes');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const scenes = data.scenes || [];
+        if (scenes.length === 0) {
+          scenesGridEl.innerHTML = '<div class="empty">暂无已建图场景</div>';
+          return;
+        }
+        scenesGridEl.innerHTML = '';
+        for (const s of scenes) {
+          const a = document.createElement('a');
+          a.className = 'scene-card';
+          a.href = `/?scene=${encodeURIComponent(s.scene_id)}`;
+          a.innerHTML = `
+            <div class="stitle">${escapeHtml(s.label)}</div>
+            <div class="smeta">场景 ID：${escapeHtml(s.scene_id)} · ${s.has_source_video ? '含原视频联动' : '纯 3D 图鉴'}</div>
+          `;
+          scenesGridEl.appendChild(a);
+        }
+      } catch (_) {}
+    }
+
+    async function boot() {
+      const savedCode = localStorage.getItem('scenedex_access_code');
+      if (savedCode) accessCodeInput.value = savedCode;
+      try {
+        const cfg = await (await fetch('/api/config')).json();
+        maxUploadMb = cfg.max_upload_mb || 500;
+        requiresAccessCode = Boolean(cfg.requires_access_code);
+        document.getElementById('upload-limit-sub').textContent =
+          `支持手机拍摄的 MP4 / MOV / WebM（上限 ${maxUploadMb} MB），自动矫正竖屏/横屏方向`;
+        if (requiresAccessCode) accessCodeField.classList.remove('hidden');
+      } catch (_) {}
+      await Promise.all([refreshJobs(), refreshScenes()]);
+      setInterval(refreshJobs, 2500);
+    }
+
+    document.getElementById('btn-refresh-jobs').addEventListener('click', () => { refreshJobs(); refreshScenes(); });
+    boot();
+  </script>
+</body>
+</html>
+

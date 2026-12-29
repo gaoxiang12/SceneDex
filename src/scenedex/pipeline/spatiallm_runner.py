@@ -18,6 +18,7 @@ import torch.nn.functional as F
 import trimesh
 
 from scenedex.datasets.arkitscenes import ARKitScenesDataset
+from scenedex.datasets.base import BaseRGBDDataset
 
 
 # ---------------------------------------------------------------------------
@@ -266,34 +267,30 @@ def install_spatiallm_shims(repo_dir: str | Path = "playground/repos/SpatialLM")
 # RGB-D Fused Room Point Cloud + Manhattan Yaw Alignment
 # ---------------------------------------------------------------------------
 
-def fuse_rgbd_room_pointcloud(
-    scene_dir: str | Path,
+def fuse_dataset_pointcloud(
+    dataset: BaseRGBDDataset,
     *,
     num_keyframes: int = 160,
     voxel_size_m: float = 0.02,
-    depth_min_m: float = 0.25,
-    depth_max_m: float = 4.5,
+    depth_min_m: float = 0.20,
+    depth_max_m: float = 5.5,
     min_confidence: int = 2,
     pixel_stride: int = 2,
     out_ply: str | Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fuse posed RGB-D frames into a clean voxel-averaged Z-up colored room point cloud."""
-    ds = ARKitScenesDataset(
-        scene_dir,
-        rgb_stream="vga_wide",
-        prefer_highres_depth=False,
-        max_pose_time_diff_s=0.15,
-    )
-    total = len(ds)
+    """Fuse posed RGB-D frames from ANY `BaseRGBDDataset` into a voxel-averaged Z-up point cloud."""
+    total = len(dataset)
+    if total == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
     indices = np.linspace(0, total - 1, min(num_keyframes, total), dtype=int)
-    conf_dir = Path(scene_dir) / "confidence"
+    conf_dir = Path(dataset.scene_dir) / "confidence"
+    use_conf_dir = min_confidence > 0 and conf_dir.is_dir()
 
-    # Incremental voxel accumulator: dict[(vx,vy,vz)] -> [sum_x, sum_y, sum_z, sum_r, sum_g, sum_b, count]
     all_pts: list[np.ndarray] = []
     all_cols: list[np.ndarray] = []
 
     for idx in indices:
-        frame = ds[int(idx)]
+        frame = dataset[int(idx)]
         if frame.depth_path is None or not frame.depth_path.is_file():
             continue
         bgr = cv2.imread(str(frame.rgb_path), cv2.IMREAD_COLOR)
@@ -306,11 +303,12 @@ def fuse_rgbd_room_pointcloud(
         dep_m = dep_raw.astype(np.float32) / float(frame.depth_scale)
 
         valid = (dep_m >= depth_min_m) & (dep_m <= depth_max_m)
-        conf_p = conf_dir / frame.depth_path.name
-        if min_confidence > 0 and conf_p.is_file():
-            conf = cv2.imread(str(conf_p), cv2.IMREAD_UNCHANGED)
-            if conf is not None and conf.shape[:2] == (dh, dw):
-                valid &= conf >= min_confidence
+        if use_conf_dir:
+            conf_p = conf_dir / frame.depth_path.name
+            if conf_p.is_file():
+                conf = cv2.imread(str(conf_p), cv2.IMREAD_UNCHANGED)
+                if conf is not None and conf.shape[:2] == (dh, dw):
+                    valid &= conf >= min_confidence
 
         if pixel_stride > 1:
             mask_s = np.zeros_like(valid)
@@ -338,10 +336,13 @@ def fuse_rgbd_room_pointcloud(
         all_pts.append(pts_w)
         all_cols.append(cols)
 
+    if not all_pts:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
+
     pts_cat = np.concatenate(all_pts, axis=0)
     cols_cat = np.concatenate(all_cols, axis=0)
 
-    # Voxel-grid average + outlier filter (require >= 2 observations per 2cm voxel)
+    # Voxel-grid average + outlier filter (require >= 2 observations per voxel when dense)
     q = np.floor(pts_cat / voxel_size_m).astype(np.int64)
     q_shift = q - q.min(axis=0, keepdims=True)
     keys = (q_shift[:, 0] << 40) | (q_shift[:, 1] << 20) | q_shift[:, 2]
@@ -352,10 +353,10 @@ def fuse_rgbd_room_pointcloud(
     _, idx_start, counts = np.unique(keys_s, return_index=True, return_counts=True)
 
     keep = counts >= 2
-    idx_keep = idx_start[keep]
+    if int(keep.sum()) < 500:
+        keep = counts >= 1
     cnt_keep = counts[keep].astype(np.float32)[:, None]
 
-    # Segment sums via add.reduceat
     pts_sum = np.add.reduceat(pts_s, idx_start, axis=0)[keep]
     cols_sum = np.add.reduceat(cols_s, idx_start, axis=0)[keep]
     pts_out = (pts_sum / cnt_keep).astype(np.float32)
@@ -364,10 +365,42 @@ def fuse_rgbd_room_pointcloud(
     if out_ply is not None:
         out_p = Path(out_ply)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        pc = trimesh.points.PointCloud(vertices=pts_out, colors=cols_out)
+        rgba = np.full((len(pts_out), 4), 255, dtype=np.uint8)
+        rgba[:, :3] = cols_out
+        pc = trimesh.points.PointCloud(vertices=pts_out, colors=rgba)
         pc.export(str(out_p))
 
     return pts_out, cols_out
+
+
+def fuse_rgbd_room_pointcloud(
+    scene_dir: str | Path,
+    *,
+    num_keyframes: int = 160,
+    voxel_size_m: float = 0.02,
+    depth_min_m: float = 0.25,
+    depth_max_m: float = 4.5,
+    min_confidence: int = 2,
+    pixel_stride: int = 2,
+    out_ply: str | Path | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fuse posed ARKitScenes RGB-D frames into a clean voxel-averaged Z-up colored room point cloud."""
+    ds = ARKitScenesDataset(
+        scene_dir,
+        rgb_stream="vga_wide",
+        prefer_highres_depth=False,
+        max_pose_time_diff_s=0.15,
+    )
+    return fuse_dataset_pointcloud(
+        ds,
+        num_keyframes=num_keyframes,
+        voxel_size_m=voxel_size_m,
+        depth_min_m=depth_min_m,
+        depth_max_m=depth_max_m,
+        min_confidence=min_confidence,
+        pixel_stride=pixel_stride,
+        out_ply=out_ply,
+    )
 
 
 def estimate_manhattan_yaw(points_xyz: np.ndarray, *, max_samples: int = 25000) -> float:

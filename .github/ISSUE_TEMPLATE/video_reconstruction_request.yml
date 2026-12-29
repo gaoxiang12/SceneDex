@@ -1,0 +1,56 @@
+name: "📱 提交手机视频免费试建 SceneDex 3D 场景图鉴"
+description: "上传你的手机扫描视频网盘链接，我们在本地 GPU 跑完重建流水线后回复便携 `.zip` 地图包，拖入在线 3D 查看器即可零安装浏览！"
+title: "[试建申请] 场景名称"
+labels: ["video-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 拍摄建议（获得最佳 3D 重建效果）
+        - **时长**：20 ~ 60 秒（1080p / 30fps，MP4 或 MOV），文件建议 < 200 MB
+        - **运镜**：手持手机**缓慢平稳移动**，尽量绕物体多角度扫描，避免快速甩镜头和纯白无纹理大墙面
+        - **隐私提示**：请勿拍摄包含个人敏感信息或隐私证件的画面；如不希望视频链接在 Issue 中公开，可在网盘设置提取码或仅提交公开桌面/办公/货架场景
+
+  - type: input
+    id: video_url
+    attributes:
+      label: "视频下载链接（网盘 / Google Drive / OneDrive 等）"
+      description: "请确保链接可直接下载，如有提取码请一并填写"
+      placeholder: "https://... （提取码：xxxx）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scene_type
+    attributes:
+      label: "场景类型"
+      options:
+        - "indoor（室内房间：客厅 / 卧室 / 办公室 / 厨房）"
+        - "tabletop（桌面物体近景）"
+        - "retail（货架商品陈列）"
+    validations:
+      required: true
+
+  - type: input
+    id: extra_prompts
+    attributes:
+      label: "希望重点识别的物体关键词（可选，英文逗号分隔）"
+      placeholder: "例如：coffee mug, router, 3d printer, keyboard"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: public_demo
+    attributes:
+      label: "重建完成后是否允许作为公开示例展示在项目主页？"
+      options:
+        - "仅回复地图包链接给我个人查看（不加入公开示例）"
+        - "允许加入 SceneDex 公开 3D Demo 展示"
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ### 收到地图包（`.zip`）后怎么查看？
+        无需安装 Python 或任何本地环境！直接打开 **SceneDex 在线 3D 查看器（GitHub Pages）**，点击顶部 **「打开地图包」** 或将 `.zip` 文件直接拖入网页即可离线 3D 漫游（文件仅在你的浏览器本地解包，不会上传到任何服务器）。

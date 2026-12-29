@@ -343,17 +343,17 @@ def main() -> None:
         shutil.which("ffmpeg") or "ffmpeg",
         "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(args.fps),
-        "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "fast",
+        "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "fast", "-movflags", "+faststart",
         str(args.out_video),
     ]
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     preview_dir = args.stage5_dir / "video_previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
-    save_frames = {810, 1440, 2438}
 
     ar_assets = [r for r in obj_assets if not r["is_countertop"]]
     n_frames = len(ds)
+    save_frames = {n_frames // 4, n_frames // 2, (3 * n_frames) // 4}
     n_walls = sum(1 for s in scene_map.structures if s.label == "wall")
     n_fix = sum(1 for o in scene_map.objects if (o.extra or {}).get("stage5_fixture"))
     n_obj = len(scene_map.objects) - n_fix

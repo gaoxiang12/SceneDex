@@ -23,8 +23,10 @@ playground/
 *.mov
 *.rrd
 
-# Local / machine-specific workspace instructions
+# Local / machine-specific workspace instructions & internal design docs
 agent.md
+design/
+demo/*.mp4
 
 # IDE / OS
 .vscode/

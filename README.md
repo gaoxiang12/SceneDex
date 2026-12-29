@@ -4,7 +4,14 @@
 
 在传统视觉 SLAM 稠密几何重建（点云 / Mesh / 3DGS）的基础上，SceneDex 自动构建包含 **完整 3D 物体网格与 6DoF 位姿 + 3D OBB + 多模态细粒度物体档案（名称、品牌、OCR、颜色、材质、内容物、状态、空间关系）+ 建筑结构平面 + 地面矢量线条** 的分层场景图，并配套 **3D 语义场景地图工作室（交互浏览与在线编辑）** 与 **Viser 3D 地图浏览器**。
 
-> 详细架构设计、数据集选型与模型资产清单请参见 [design/README.md](design/README.md)（包含 [architecture_and_models.md](design/architecture_and_models.md) 与 [model_inventory.md](design/model_inventory.md)）。
+---
+
+## 完整流水线演示（Pipeline Demo）
+
+[![SceneDex 完整流水线演示](demo/pipeline_demo_preview.gif)](https://github.com/gaoxiang12/SceneDex/releases/download/demo-v1/scenedex_pipeline_demo.mp4)
+
+> ▶ **[点击观看 / 下载完整 1080p 高清带配乐演示视频（1 分 53 秒）](https://github.com/gaoxiang12/SceneDex/releases/download/demo-v1/scenedex_pipeline_demo.mp4)**（或前往 [Release `demo-v1`](https://github.com/gaoxiang12/SceneDex/releases/tag/demo-v1) 获取）  
+> 基于实景 `42446540`（客厅 + 餐厅 + 厨房 · 27.4 m²），完整展示 **原始扫描视频 → Stage 1 稠密点云/3DGS → Stage 2 开放词汇分割与 3D 聚类 → Stage 4 Model-Free 3D 网格与 6DoF → Stage 3 Qwen4 细粒度档案与 Stage 5 建筑一体化 → 3D 场景图鉴工作室交互浏览** 全流程。
 
 ---
 
@@ -42,8 +49,6 @@ SceneDex 采用模块化多阶段离线流水线，各阶段核心模型与职�
 | **Stage 3 · 细粒度物体图鉴建档** | **`Qwen/Qwen4-35B-A3B-FP8`**（或 **`Qwen3.5-9B`** 等多模态 VLM） | 基于每个 3D 实例的上下文高亮图 + 多视角最清晰特写图 + 3D 物理尺寸与邻近物体提示，生成结构化中英文物体档案（品牌/OCR/材质/内容物/状态） | 支持本地 GPU 推理及 vLLM / SGLang OpenAI 兼容 API 多并发调用，内置防幻觉约束 |
 | **Stage 4 · Model-Free 3D 网格与 6DoF 精定位** | **`Hunyuan3D-2.1`** / **`microsoft/TRELLIS.2-4B`** + **`Metric6D`** + **`google/siglip2-so400m-patch16-naflex`** | 由最佳视角 RGBA 抠图生成完整水密 3D 网格，经 Metric6D 零样本多视角 6DoF 位姿与公制尺度校准，并通过 SigLIP 2 五门控自动 QA 过滤误检 | 无需预先扫描或提供物体 CAD 模型；Metric6D 支持透明、反光等困难物体 |
 | **Stage 5 · 建筑结构与大件布局解析** | **`manycore-research/SpatialLM1.1-Llama-1B`** + 曼哈顿正交平面拟合 | 从融合点云解析墙体、门、窗、天花板、嵌入式立面与大件家具布局，提取地面矢量线并导出一体化 `scene_stage5_complete.glb` 与 CAD 平面蓝图 | 内置纯 PyTorch 兼容垫片，无需复杂编译依赖即可推理 |
-
-> 更多模型版本、磁盘占用、Gated 权限说明及替代选型见 [design/model_inventory.md](design/model_inventory.md)。
 
 ---
 
@@ -376,10 +381,8 @@ if candidates:
 SceneDex/
 ├── configs/
 │   └── default.yaml                 # 数据集、关键帧、TSDF 与浏览器默认参数
-├── design/
-│   ├── README.md                    # 设计文档索引
-│   ├── architecture_and_models.md   # 分层场景图架构与模型选型详解
-│   └── model_inventory.md           # 预训练权重清单与准备说明
+├── demo/
+│   └── pipeline_demo_preview.gif    # 全流水线动态预览图（完整 1080p 视频见 Release）
 ├── src/scenedex/
 │   ├── schema.py                    # SceneMap / ObjectInstance / ObjectProfile / StructurePlane 等 Pydantic 定义
 │   ├── datasets/                    # ARKitScenes、TUM RGB-D 数据加载器

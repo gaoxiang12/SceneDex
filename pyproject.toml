@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scenedex"
+version = "0.1.0"
+description = "SceneDex (场景图鉴): Model-Free Open-Vocabulary 3D Scene Atlas & Structured Indoor Mapping"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24,<2.0",
+    "scipy>=1.11",
+    "opencv-python-headless>=4.9",
+    "pillow>=10.0",
+    "trimesh>=4.0",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+    "rich>=13.7",
+    "viser>=0.2",
+    "huggingface-hub>=0.27",
+    "transformers>=5.0",
+    "safetensors>=0.4",
+    "torch>=2.6",
+    "torchvision>=0.21",
+    "gsplat>=1.4",
+    "plyfile>=1.0",
+    "pycolmap>=3.10",
+    "shapely>=2.0",
+    "fast-simplification>=0.1",
+    "accelerate>=1.0",
+    "einops>=0.7",
+    "scikit-learn>=1.4",
+    "scikit-image>=0.22",
+]
+
+[project.optional-dependencies]
+gen3d = [
+    "diffusers>=0.30",
+    "omegaconf>=2.3",
+    "timm>=1.0",
+    "pygltflib>=1.16",
+    "addict>=2.4",
+    "torchdiffeq>=0.2",
+    "dataclasses-json>=0.6",
+]
+tsdf = [
+    "open3d>=0.18",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/scenedex"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

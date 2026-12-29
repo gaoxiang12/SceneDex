@@ -1,0 +1,25 @@
+dataset:
+  name: arkitscenes
+  root_dir: data/arkitscenes
+  split: Validation
+  video_id: "42446540"
+  prefer_highres_rgb: true
+  prefer_highres_depth: true
+  min_depth_m: 0.15
+  max_depth_m: 8.0
+  min_depth_confidence: 1          # 0=low, 1=medium, 2=high (used for lowres_depth)
+  max_pose_time_diff_s: 0.02
+
+keyframes:
+  min_translation_m: 0.15
+  min_rotation_deg: 10.0
+  sharpness_window_size: 3         # pick sharpest frame within local window
+
+tsdf:
+  voxel_length_m: 0.015
+  sdf_trunc_m: 0.06
+  depth_trunc_m: 5.0
+
+viewer:
+  host: "0.0.0.0"
+  port: 8080

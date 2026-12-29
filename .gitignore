@@ -1,0 +1,32 @@
+# Python / Virtualenvs
+.venv/
+.venv*/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Datasets, pretrained weights, caches, and heavy outputs
+data/
+outputs/
+result/
+playground/
+.local/
+.cache/
+*.ply
+*.glb
+*.obj
+*.zip
+*.tar.gz
+*.mov
+*.rrd
+
+# Local / machine-specific workspace instructions
+agent.md
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

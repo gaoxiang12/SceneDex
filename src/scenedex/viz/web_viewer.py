@@ -193,25 +193,38 @@ class SceneMapStore:
             return {"deleted": instance_id, "remaining": len(self._scene_map.objects)}
 
 
+class _RobustThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+
 def create_viewer_server(stage5_dir: str | Path, host: str = "0.0.0.0", port: int = 8090) -> ThreadingHTTPServer:
     store = SceneMapStore(Path(stage5_dir))
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # keep logs clean
-            return
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"[viewer] {self.address_string()} - {fmt % args}", flush=True)
 
         def _send_bytes(self, body: bytes, content_type: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-cache")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                self.close_connection = True
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -315,4 +328,4 @@ def create_viewer_server(stage5_dir: str | Path, host: str = "0.0.0.0", port: in
                 return
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _RobustThreadingHTTPServer((host, port), Handler)

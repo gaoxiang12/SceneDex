@@ -6,10 +6,11 @@
 
 ---
 
-## 在线 3D 场景图鉴体验（零安装 · GitHub Pages）
+## 在线体验与免费上传试建（零安装）
 
-- 🌐 **[在线交互式 3D Demo（GitHub Pages）](https://gaoxiang12.github.io/SceneDex/)**：无需安装环境，直接在浏览器中 360° 漫游重建场景、查看 Qwen4 细粒度物体档案与整屋估值、联动回放原始实拍视频；同时支持点击顶部 **「打开地图包」** 或直接**拖拽本地 `.zip` 地图包**到网页零安装离线查看（纯浏览器本地解包，文件不上传）。
-- 📱 **[提交你的手机视频免费试建](https://github.com/gaoxiang12/SceneDex/issues/new?template=video_reconstruction_request.yml)**：提交一段 20–60 秒手机扫描视频链接，我们在本地 GPU 完成重建后回复便携 `.zip` 地图包，拖入上方在线查看器即可立即浏览。
+- 📱 **[在线上传手机视频 · 自动 3D 重建（免注册 · 匿名可用）](http://47.103.220.190:8090/upload)**：直接用手机或电脑浏览器上传 MP4 / MOV / WebM 扫描视频（单视频上限 **150 MB**，后台自动排队重建），支持实时查看排队进度；重建完成后自动生成**仅你本人可见的私密 3D 场景链接**，可在线漫游并一键下载便携 `.zip` 地图包（在线产物保留 **72 小时**，下载 `.zip` 后可随时拖入下方 GitHub Pages 查看器永久离线回看）。
+- 🌐 **[在线交互式 3D Demo（GitHub Pages）](https://gaoxiang12.github.io/SceneDex/)**：无需安装环境，直接在浏览器中 360° 漫游精选重建场景、查看细粒度物体档案与整屋估值、联动回放原始实拍视频；同时支持点击顶部 **「打开地图包」** 或直接**拖拽本地 `.zip` 地图包**到网页零安装离线查看（纯浏览器本地解包，文件不上传）。
+- 💬 *若在线队列临时已满或需要提交 > 150 MB 的大视频，也可通过 [GitHub Issue 视频试建表单](https://github.com/gaoxiang12/SceneDex/issues/new?template=video_reconstruction_request.yml) 提交网盘链接。*
 
 ---
 
@@ -53,7 +54,7 @@ SceneDex 采用模块化多阶段离线流水线，各阶段核心模型与职�
 | :--- | :--- | :--- | :--- |
 | **Stage 1 · 几何重建与位姿** | **COLMAP (`pycolmap`)** / **3DGS (`gsplat`)** / RGB-D 融合；纯 RGB 拓展：**`facebook/map-anything-apache`**、**`depth-anything/DA3-LARGE-1.1`** | 相机位姿估计、全局 BA、稠密点云与 3DGS 重建 | RGB-D 场景支持直接融合或 COLMAP+3DGS 精修；纯视频场景自动走 SfM / 视觉几何重建 |
 | **Stage 2 · 开放词汇分割与 3D 聚类** | **`SAM 3`** + **`DINOv3`**（`facebook/dinov3-vitl16-pretrain-lvd1689m`） | 开放词汇 2D 实例检测分割、跨帧视频跟踪与跨视角外观特征提取，聚合并去重 3D 物体实例 | 无需固定闭集词表，支持 `--extra-prompts` / `--prompts` 自由扩展目标类别 |
-| **Stage 3 · 细粒度物体图鉴建档** | **`Qwen/Qwen4-35B-A3B-FP8`**（或 **`Qwen3.5-9B`** 等多模态 VLM） | 基于每个 3D 实例的上下文高亮图 + 多视角最清晰特写图 + 3D 物理尺寸与邻近物体提示，生成结构化中英文物体档案（品牌/OCR/材质/内容物/状态） | 支持本地 GPU 推理及 vLLM / SGLang OpenAI 兼容 API 多并发调用，内置防幻觉约束 |
+| **Stage 3 · 细粒度物体图鉴建档** | **`Qwen/Qwen4-35B-A3B-FP8`** | 基于每个 3D 实例的上下文高亮图 + 多视角最清晰特写图 + 3D 物理尺寸与邻近物体提示，生成结构化中英文物体档案（品牌/OCR/材质/内容物/状态） | 全流水线统一走 Qwen4：自动托管单卡 `.venv-qwen4/bin/vllm` 并发推理（推理完毕自动释放显存），也支持 `--api-base` 复用常驻 vLLM / SGLang 服务 |
 | **Stage 4 · Model-Free 3D 网格与 6DoF 精定位** | **`Hunyuan3D-2.1`** / **`microsoft/TRELLIS.2-4B`** + **`Metric6D`** + **`google/siglip2-so400m-patch16-naflex`** | 由最佳视角 RGBA 抠图生成完整水密 3D 网格，经 Metric6D 零样本多视角 6DoF 位姿与公制尺度校准，并通过 SigLIP 2 五门控自动 QA 过滤误检 | 无需预先扫描或提供物体 CAD 模型；Metric6D 支持透明、反光等困难物体 |
 | **Stage 5 · 建筑结构与大件布局解析** | **`manycore-research/SpatialLM1.1-Llama-1B`** + 曼哈顿正交平面拟合 | 从融合点云解析墙体、门、窗、天花板、嵌入式立面与大件家具布局，提取地面矢量线并导出一体化 `scene_stage5_complete.glb` 与 CAD 平面蓝图 | 内置纯 PyTorch 兼容垫片，无需复杂编译依赖即可推理 |
 
@@ -195,22 +196,21 @@ uv run python scripts/stage4_qa_verify.py \
   --stage4-dir result/stage4_42446540
 ```
 
-#### Stage 3：多模态细粒度物体档案建库（Qwen4 / Qwen-VL）
+#### Stage 3：多模态细粒度物体档案建库（Qwen4-35B-A3B-FP8）
 
-基于验收通过的 3D 实例，结合上下文高亮图、多角度特写图、真实 3D 物理尺寸与空间邻居提示，生成结构化中英文物体档案：
+基于验收通过的 3D 实例，结合上下文高亮图、多角度特写图、真实 3D 物理尺寸与空间邻居提示，统一使用 **`Qwen4-35B-A3B-FP8`** 生成结构化中英文物体档案：
 
 ```bash
-# 方式 A：通过本地 vLLM / SGLang OpenAI 兼容服务高并发运行（推荐用于 Qwen4-35B-A3B-FP8）
+# 方式 A：零配置直接运行（自动在当前 GPU 启动临时 .venv-qwen4/bin/vllm，8 路并发建档后自动退出释放显存）
+uv run python scripts/run_stage3.py \
+  --stage4-dir result/stage4_42446540
+
+# 方式 B：复用已常驻的本地 vLLM / SGLang OpenAI 兼容服务（跳过启动耗时）
 uv run python scripts/run_stage3.py \
   --stage4-dir result/stage4_42446540 \
   --api-base http://127.0.0.1:8123/v1 \
   --api-model Qwen4-35B-A3B-FP8 \
   --workers 8
-
-# 方式 B：直接加载本地权重推理（支持 --shard-idx / --num-shards 多卡分片）
-uv run python scripts/run_stage3.py \
-  --stage4-dir result/stage4_42446540 \
-  --model-dir playground/Pretrained/Qwen3.5-9B
 
 # 合并全部实例档案写回 scene_graph.json，并生成可搜索的 HTML 物体图鉴与汇总图卡
 uv run python scripts/run_stage3.py \
@@ -258,7 +258,7 @@ uv run python scripts/serve_map_viewer.py \
 
 - 在手机或电脑浏览器打开 **`http://localhost:8090/upload`**（或在 3D 工作室顶栏点击 **「上传视频」**）；
 - 选择手机拍摄的扫描视频（支持 MP4 / MOV / WebM，自动矫正手机旋转方向，12 MB 分片上传，兼容 Cloudflare Tunnel 等反代限额）；
-- 选择场景类型（`室内房间` / `桌面物体` / `货架商品`），提交后后台自动分配空闲 GPU 运行**与 ARKitScenes 完全统一的精细建图流水线**（无快速简版、无孔洞 TSDF 网格）：**DA3-LARGE-1.1 深度与位姿 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF → SigLIP 2 五门控 QA + 原生分辨率高清 UV 贴图烘焙 → Qwen 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与 2D 平面蓝图**；
+- 选择场景类型（`室内房间` / `桌面物体` / `货架商品`），提交后后台自动分配空闲 GPU 运行**与 ARKitScenes 完全统一的精细建图流水线**（无快速简版、无孔洞 TSDF 网格）：**DA3-LARGE-1.1 深度与位姿 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF → SigLIP 2 五门控 QA + 原生分辨率高清 UV 贴图烘焙 → Qwen4-35B-A3B-FP8 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与 2D 平面蓝图**；
 - 建图完成后页面实时更新，点击 **「进入 3D 场景图鉴」** 即可直接漫游、联动查看原视频并在线编辑物体档案。
 - 若需公网对外开放，可追加 `--access-code <口令> --max-upload-mb 300 --gpu-ids 1 3` 限制访问与显存占用。
 

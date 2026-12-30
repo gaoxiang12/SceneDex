@@ -1,8 +1,8 @@
 {
   "mode": "static",
   "default_scene_id": "47895341",
-  "submit_url": "https://github.com/gaoxiang12/SceneDex/issues/new?template=video_reconstruction_request.yml",
-  "submit_label": "提交视频试建",
+  "submit_url": "http://47.103.220.190:8090/upload",
+  "submit_label": "上传视频试建",
   "scenes": [
     {
       "scene_id": "47895341",

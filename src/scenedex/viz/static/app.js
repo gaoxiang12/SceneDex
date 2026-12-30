@@ -9,7 +9,7 @@ const OBB_EDGES = [
   [0, 4], [1, 5], [2, 6], [3, 7],
 ];
 
-// Global Z-up convention matching SceneDex / ARKitScenes world frame
+// Global Z-up convention matching SceneDex world frame
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
 const state = {
@@ -48,6 +48,9 @@ const state = {
   isDirty: false,
   isStaticMode: false,
   isLocalZipScene: false,
+  isPublicMode: false,
+  sceneTokens: new Map(),
+  currentSceneToken: '',
   staticManifest: null,
   activeObjectUrls: [],
   localZipFiles: new Map(),
@@ -173,7 +176,7 @@ function renderSceneValuationSummary() {
     const nFix = objs.filter(o => (o.extra || {}).stage5_fixture).length;
     const nObj = objs.length - nFix;
     const areaStr = meta.stage5_room_area_m2 ?? '—';
-    const geomModelStr = meta.geometry_model || 'SpatialLM1.1 + Hunyuan3D-2.1 + Metric6D';
+    const geomModelStr = meta.geometry_model || 'SceneDex 3D Engine';
     const titleDisp = meta.title && meta.title !== data.scene_id ? `${meta.title} (${data.scene_id})` : data.scene_id;
     const valSuffix = hasVal
       ? ` · 动产估值中位 ${formatMoney(vs.movable_replacement_total.median, vs.currency)}`
@@ -184,13 +187,18 @@ function renderSceneValuationSummary() {
     const valHtml = hasVal
       ? `<div><b>整屋动产估值：</b><span style="color:#1f5c3e;font-weight:700;">${formatMoney(vs.movable_replacement_total.low, vs.currency)} – ${formatMoney(vs.movable_replacement_total.high, vs.currency)}</span>（中位 ${formatMoney(vs.movable_replacement_total.median, vs.currency)}，${cnt.valued_movable_assets} 件）</div>`
       : '';
+    const modelRowsHtml = state.isPublicMode
+      ? ''
+      : `
+      <div><b>语义模型：</b>${escapeHtml(meta.stage3_model || 'SceneDex AI')}</div>
+      <div><b>几何模型：</b>${escapeHtml(geomModelStr)}</div>
+      `;
     document.getElementById('arch-summary').innerHTML = `
       <div><b>当前场景：</b>${escapeHtml(titleDisp)}（${escapeHtml(data.room_type_zh || '室内家居')}）</div>
       ${valHtml}
       <div><b>建筑壳体：</b>${nWalls} 面实测内墙 · ${nDoors} 门洞 · ${nWins} 窗/采光立面</div>
       <div><b>房间尺寸：</b>套内面积 ${areaStr} m² · 层高 ${(state.roomBounds.zCeil - state.roomBounds.zFloor).toFixed(2)} m</div>
-      <div><b>语义模型：</b>${escapeHtml(meta.stage3_model || 'Qwen4-35B-A3B-FP8')}</div>
-      <div><b>几何模型：</b>${escapeHtml(geomModelStr)}</div>
+      ${modelRowsHtml}
     `;
   }
 }
@@ -215,7 +223,15 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xf2ebe0);
 
-const camera = new THREE.PerspectiveCamera(48, 1, 0.05, 80);
+// Dedicated container holding all per-scene 3D nodes (walls, floor, objects, grid, OBB)
+const sceneContentGroup = new THREE.Group();
+sceneContentGroup.name = 'scenedex_scene_content';
+scene.add(sceneContentGroup);
+
+let _sceneLoadSeq = 0;
+let _sceneAbortCtrl = null;
+
+const camera = new THREE.PerspectiveCamera(48, 1, 0.05, 400);
 camera.up.set(0, 0, 1);
 
 const controls = new OrbitControls(camera, canvas);
@@ -223,7 +239,7 @@ controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.85;
 controls.minDistance = 0.12;
-controls.maxDistance = 28;
+controls.maxDistance = 240;
 
 // Warm daylight interior studio lighting
 scene.add(new THREE.AmbientLight(0xfff8ee, 0.68));
@@ -370,7 +386,7 @@ function applyWallMode(mode) {
   }
   const hasWalls = state.wallMeshes.length > 0;
   for (const bg of state.bgSurfaceMeshes) {
-    // Clean architecture first: hide any legacy TSDF bg whenever SpatialLM walls exist
+    // Clean architecture first: hide background surface whenever architectural walls exist
     const hideBg = hasWalls || mode === 'hidden';
     bg.visible = !hideBg;
     if (hideBg) continue;
@@ -422,7 +438,7 @@ function updateMeshHighlight(iid) {
 
 function updateSelectedOBB() {
   if (state.obbHelper) {
-    scene.remove(state.obbHelper);
+    sceneContentGroup.remove(state.obbHelper);
     state.obbHelper.geometry.dispose();
     state.obbHelper.material.dispose();
     state.obbHelper = null;
@@ -439,7 +455,7 @@ function updateSelectedOBB() {
   geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   const mat = new THREE.LineBasicMaterial({ color: 0xc26a2d, transparent: true, opacity: 0.95 });
   state.obbHelper = new THREE.LineSegments(geom, mat);
-  scene.add(state.obbHelper);
+  sceneContentGroup.add(state.obbHelper);
 }
 
 function focusObject(iid, closeUp = false) {
@@ -540,6 +556,14 @@ function updateCounts() {
   document.getElementById('cnt-edit').textContent = edited.length;
 }
 
+function formatShortObjId(iid) {
+  if (typeof iid === 'string' && iid.startsWith('obj_')) {
+    const parts = iid.split('_');
+    if (parts.length >= 2 && /^\d+$/.test(parts[1])) return `#${parts[1]}`;
+  }
+  return String(iid || '');
+}
+
 function renderObjectList() {
   const q = state.search.trim().toLowerCase();
   const items = [...state.objectsById.values()].filter(obj => {
@@ -551,7 +575,7 @@ function renderObjectList() {
     const p = obj.profile;
     const pe = p.price_estimate;
     const hay = [
-      obj.instance_id, p.category, p.fine_grained_name, ex.name_zh || '',
+      formatShortObjId(obj.instance_id), p.category, p.fine_grained_name, ex.name_zh || '',
       p.brand || '', (p.ocr_text || []).join(' '), p.material || '', p.state || '',
       p.description || '', ex.description_zh || '',
       (pe && pe.brand_verified) || '', (pe && pe.model_hint) || '', (pe && pe.rationale) || '',
@@ -588,7 +612,7 @@ function renderObjectList() {
       <span class="obj-swatch" style="background:${colorHexForObject(obj)}"></span>
       <div class="obj-text">
         <div class="obj-zh">${escapeHtml(zh)}</div>
-        <div class="obj-en">${escapeHtml(obj.instance_id.replace('obj_', '#'))} · ${escapeHtml(p.fine_grained_name)}</div>
+        <div class="obj-en">${escapeHtml(formatShortObjId(obj.instance_id))} · ${escapeHtml(p.fine_grained_name)}</div>
       </div>
       ${tagHtml}
     `;
@@ -632,23 +656,26 @@ function renderInspector() {
 
   const p = obj.profile;
   const ex = obj.extra || {};
-  document.getElementById('insp-id').textContent = obj.instance_id;
+  const inspIdEl = document.getElementById('insp-id');
+  const shortId = formatShortObjId(obj.instance_id);
+  inspIdEl.textContent = p.category ? `${shortId} · ${p.category}` : shortId;
+  inspIdEl.title = `Asset ID: ${obj.instance_id}`;
 
   const badge = document.getElementById('insp-source');
   if (ex.user_edited) {
     badge.textContent = '用户已修改';
     badge.className = 'badge edited';
   } else if (ex.stage5_fixture) {
-    badge.textContent = 'Stage 5 建筑立面';
+    badge.textContent = state.isPublicMode ? '建筑立面' : 'Stage 5 建筑立面';
     badge.className = 'badge fixture';
   } else {
-    badge.textContent = (p.source || 'Qwen4').replace('stage3_', '');
+    badge.textContent = state.isPublicMode ? 'AI 图鉴' : (p.source || 'AI 图鉴').replace('stage3_', '');
     badge.className = 'badge qwen';
   }
 
   const wdh = obj.wdh_cm || [0, 0, 0];
-  const iouTxt = ex.stage4_mv_mask_iou ? ` · IoU ${Number(ex.stage4_mv_mask_iou).toFixed(2)}` : '';
-  const hdTxt = ex.hd_uv_textured ? ' · HD UV 贴图' : '';
+  const iouTxt = (!state.isPublicMode && ex.stage4_mv_mask_iou) ? ` · IoU ${Number(ex.stage4_mv_mask_iou).toFixed(2)}` : '';
+  const hdTxt = ex.hd_uv_textured ? ' · 高清贴图' : '';
   document.getElementById('insp-dims').textContent = `实测 3D 尺寸：${wdh[0]} × ${wdh[1]} × ${wdh[2]} cm${iouTxt}${hdTxt}`;
   if (btnHdSolo) {
     const isSoloHere = state.hdSoloId === obj.instance_id;
@@ -1033,9 +1060,11 @@ function syncInspectorPhoto() {
 }
 
 async function loadObjectPhotos(iid) {
-  if (isOfflineScene()) return;
+  if (state.isStaticMode || state.isLocalZipScene) return;
   try {
-    const resp = await fetch(apiObjectUrl(iid, '/photos'));
+    const tok = getTokenForScene(state.currentSceneId);
+    const url = apiObjectUrl(iid, '/photos') + (tok ? `?token=${encodeURIComponent(tok)}` : '');
+    const resp = await fetch(url, { headers: getBrowserJobTokensHeader() });
     if (!resp.ok) return;
     const data = await resp.json();
     if (state.selectedId !== iid) return;
@@ -1060,7 +1089,7 @@ function renderLightboxContent() {
   const ex = obj.extra || {};
   const wdh = obj.wdh_cm || [0, 0, 0];
   const photo = state.activePhotos[state.activePhotoIdx] || state.activePhotos[0];
-  lbTitle.textContent = `${ex.name_zh || obj.profile.fine_grained_name}（${obj.instance_id}）`;
+  lbTitle.textContent = `${ex.name_zh || obj.profile.fine_grained_name}（${formatShortObjId(obj.instance_id)} · ${obj.profile.category}）`;
   lbSub.textContent = `${obj.profile.fine_grained_name} · ${wdh[0]} × ${wdh[1]} × ${wdh[2]} cm` + (photo && photo.label ? ` · ${photo.label}` : '');
   const url = getPhotoUrl(photo, state.photoMode);
   if (url) lbImg.src = url;
@@ -1129,7 +1158,7 @@ async function runOfflineRevalue() {
     renderObjectList();
     renderInspector();
     const pe = data.object && data.object.profile && data.object.profile.price_estimate;
-    const eng = data.revalue_engine && data.revalue_engine.startsWith('qwen4') ? '本地 Qwen4' : '离线 3D 先验';
+    const eng = data.revalue_engine && data.revalue_engine.includes('vlm') || (data.revalue_engine && data.revalue_engine.startsWith('qwen')) ? '本地多模态模型' : '离线 3D 先验';
     const rangeTxt = pe && pe.pricing_tier !== 'non_retail_fixture'
       ? `${formatMoney(pe.replacement_low, pe.currency)}–${formatMoney(pe.replacement_high, pe.currency)}`
       : '固定硬装(¥0)';
@@ -1145,7 +1174,27 @@ async function runOfflineRevalue() {
 }
 
 function isOfflineScene() {
-  return Boolean(state.isStaticMode || state.isLocalZipScene);
+  return Boolean(state.isStaticMode || state.isLocalZipScene || state.isPublicMode);
+}
+
+function getBrowserJobTokensHeader() {
+  const toks = new Set();
+  if (state.currentSceneToken) toks.add(state.currentSceneToken);
+  for (const t of state.sceneTokens.values()) if (t) toks.add(t);
+  try {
+    const raw = localStorage.getItem('scenedex_my_job_tokens');
+    const obj = raw ? JSON.parse(raw) : {};
+    if (obj && typeof obj === 'object') {
+      for (const v of Object.values(obj)) if (v) toks.add(String(v));
+    }
+  } catch (_) {}
+  const arr = [...toks];
+  return arr.length > 0 ? { 'X-Job-Tokens': arr.join(',') } : {};
+}
+
+function getTokenForScene(sceneId) {
+  if (!sceneId) return state.currentSceneToken || '';
+  return state.sceneTokens.get(sceneId) || (sceneId === state.currentSceneId ? state.currentSceneToken : '') || '';
 }
 
 function parseListStr(val) {
@@ -1220,8 +1269,10 @@ function applyOfflineUiChrome() {
       : '联网检索京东/什么值得买/宜家等实时参考价';
   }
   if (btnDownloadBundle) {
-    if (!offline && state.currentSceneId) {
-      btnDownloadBundle.href = `/api/scenes/${encodeURIComponent(state.currentSceneId)}/bundle.zip`;
+    if (!state.isStaticMode && !state.isLocalZipScene && state.currentSceneId) {
+      const tok = getTokenForScene(state.currentSceneId);
+      const tokQs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+      btnDownloadBundle.href = `/api/scenes/${encodeURIComponent(state.currentSceneId)}/bundle.zip${tokQs}`;
       btnDownloadBundle.classList.remove('hidden');
     } else {
       btnDownloadBundle.classList.add('hidden');
@@ -1371,7 +1422,7 @@ async function saveCurrentEdits() {
     rebuildFloatingLabels();
     if (data.revalued) {
       const pe = data.object && data.object.profile && data.object.profile.price_estimate;
-      const eng = data.revalue_engine && data.revalue_engine.startsWith('qwen4') ? '本地 Qwen4' : '离线 3D 先验';
+      const eng = data.revalue_engine && data.revalue_engine.includes('vlm') || (data.revalue_engine && data.revalue_engine.startsWith('qwen')) ? '本地多模态模型' : '离线 3D 先验';
       const rangeTxt = pe && pe.pricing_tier !== 'non_retail_fixture'
         ? `${formatMoney(pe.replacement_low, pe.currency)}–${formatMoney(pe.replacement_high, pe.currency)}`
         : '固定硬装(¥0)';
@@ -1426,7 +1477,7 @@ async function resetCurrentObject() {
     renderObjectList();
     renderInspector();
     rebuildFloatingLabels();
-    showToast(`已恢复 ${state.selectedId} 的 Qwen 原始标注`);
+    showToast(`已恢复 ${state.selectedId} 的原始 AI 标注`);
   } catch (err) {
     showToast(`恢复失败：${err.message}`, true);
   }
@@ -1520,12 +1571,17 @@ function projectLabels() {
   const placed = [];
 
   // Sort closer objects first so near labels win collisions; selected label always wins!
+  const MAX_VISIBLE_LABELS = 45;
   const entries = [...labelElements.entries()].map(([iid, rec]) => {
     const d = camera.position.distanceTo(rec.pos);
     return { iid, rec, d: iid === state.selectedId ? -1 : d };
   }).sort((a, b) => a.d - b.d);
 
   for (const { iid, rec } of entries) {
+    if (iid !== state.selectedId && placed.length >= MAX_VISIBLE_LABELS) {
+      rec.el.style.display = 'none';
+      continue;
+    }
     const meshes = state.meshesById.get(iid);
     if (meshes && meshes.length > 0 && !meshes[0].visible) {
       rec.el.style.display = 'none';
@@ -1709,13 +1765,21 @@ function seekVideoToObject(obj) {
 // ---------------------------------------------------------------------------
 // Scene Cleanup & Multi-Scene Loading
 // ---------------------------------------------------------------------------
+function disposeMaterial(m) {
+  if (!m) return;
+  for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap']) {
+    if (m[k] && typeof m[k].dispose === 'function') m[k].dispose();
+  }
+  if (typeof m.dispose === 'function') m.dispose();
+}
+
 function disposeObject3D(root) {
   if (!root) return;
   root.traverse(obj => {
     if (obj.geometry) obj.geometry.dispose();
     if (obj.material) {
-      if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
-      else obj.material.dispose();
+      if (Array.isArray(obj.material)) obj.material.forEach(disposeMaterial);
+      else disposeMaterial(obj.material);
     }
   });
 }
@@ -1729,26 +1793,16 @@ function revokeActiveObjectUrls() {
 
 function clearCurrentScene() {
   revokeActiveObjectUrls();
-  if (state.sceneRoot) {
-    scene.remove(state.sceneRoot);
-    disposeObject3D(state.sceneRoot);
-    state.sceneRoot = null;
+  // Sweep every per-scene 3D node (walls, floor, objects, grid, ground lines, OBB)
+  while (sceneContentGroup.children.length > 0) {
+    const child = sceneContentGroup.children[sceneContentGroup.children.length - 1];
+    sceneContentGroup.remove(child);
+    disposeObject3D(child);
   }
-  if (state.groundLinesGroup) {
-    scene.remove(state.groundLinesGroup);
-    disposeObject3D(state.groundLinesGroup);
-    state.groundLinesGroup = null;
-  }
-  if (state.gridHelper) {
-    scene.remove(state.gridHelper);
-    disposeObject3D(state.gridHelper);
-    state.gridHelper = null;
-  }
-  if (state.obbHelper) {
-    scene.remove(state.obbHelper);
-    disposeObject3D(state.obbHelper);
-    state.obbHelper = null;
-  }
+  state.sceneRoot = null;
+  state.groundLinesGroup = null;
+  state.gridHelper = null;
+  state.obbHelper = null;
   state.objectsById.clear();
   state.meshesById.clear();
   state.wallMeshes = [];
@@ -1769,6 +1823,16 @@ function clearCurrentScene() {
   sceneVideo.removeAttribute('src');
   sceneVideo.load();
   renderInspector();
+}
+
+function beginSceneLoad() {
+  const loadSeq = ++_sceneLoadSeq;
+  if (_sceneAbortCtrl) {
+    try { _sceneAbortCtrl.abort(); } catch (_) {}
+  }
+  _sceneAbortCtrl = new AbortController();
+  clearCurrentScene();
+  return { loadSeq, signal: _sceneAbortCtrl.signal };
 }
 
 function resolveRelativeUrl(basePath, rel) {
@@ -1835,7 +1899,8 @@ function computeRoomBoundsJs(sceneData) {
   };
 }
 
-async function renderLoadedScenePayload(data, { isLocalZip = false, updateUrl = true } = {}) {
+async function renderLoadedScenePayload(data, { isLocalZip = false, updateUrl = true, loadSeq = _sceneLoadSeq, signal = undefined } = {}) {
+  if (loadSeq !== _sceneLoadSeq) return;
   if (staticWelcomeOverlay) staticWelcomeOverlay.classList.add('hidden');
   state.isLocalZipScene = Boolean(isLocalZip);
   state.sceneData = data;
@@ -1854,6 +1919,9 @@ async function renderLoadedScenePayload(data, { isLocalZip = false, updateUrl = 
     try {
       const u = new URL(window.location.href);
       u.searchParams.set('scene', data.scene_id);
+      const tok = getTokenForScene(data.scene_id);
+      if (tok) u.searchParams.set('token', tok);
+      else u.searchParams.delete('token');
       window.history.replaceState(null, '', u.toString());
     } catch (_) {}
   }
@@ -1912,25 +1980,46 @@ async function renderLoadedScenePayload(data, { isLocalZip = false, updateUrl = 
   }
   glGroup.visible = state.showGround;
   state.groundLinesGroup = glGroup;
-  scene.add(glGroup);
+  sceneContentGroup.add(glGroup);
 
-  // Subtle warm architectural reference grid centered directly beneath this room
-  const gridSize = Math.max(14, Math.ceil(Math.max(state.roomBounds.spanX, state.roomBounds.spanY) * 2.4));
-  const gridHelper = new THREE.GridHelper(gridSize, gridSize * 2, 0xd4c4ae, 0xe4d9c8);
-  gridHelper.rotation.x = Math.PI / 2; // XY plane for Z-up
+  // Dynamically adapt camera frustum, zoom range, and lights for anything from 5 m² rooms to 1000+ m² floors
+  const floorDiag = Math.max(4.0, Math.hypot(state.roomBounds.spanX, state.roomBounds.spanY));
+  camera.near = Math.max(0.05, Math.min(0.25, floorDiag * 0.0015));
+  camera.far = Math.max(160, floorDiag * 6.5);
+  camera.updateProjectionMatrix();
+  controls.maxDistance = Math.max(32, floorDiag * 2.6);
+
   const floorCenterW = manhattanToWorldVec(state.roomBounds.cx, state.roomBounds.cy, state.roomBounds.zFloor - 0.05);
+  dir1.position.set(floorCenterW.x + floorDiag * 0.8, floorCenterW.y - floorDiag * 0.8, state.roomBounds.zCeil + floorDiag * 1.4);
+  dir2.position.set(floorCenterW.x - floorDiag * 0.9, floorCenterW.y + floorDiag * 0.9, state.roomBounds.zCeil + floorDiag * 1.0);
+  dir3.position.set(floorCenterW.x, floorCenterW.y + floorDiag * 0.8, state.roomBounds.zFloor - floorDiag * 0.4);
+
+  // Subtle warm architectural reference grid centered directly beneath this room/floor
+  const gridSize = Math.max(14, Math.ceil(Math.max(state.roomBounds.spanX, state.roomBounds.spanY) * 2.2));
+  const gridDivs = Math.min(120, Math.max(20, Math.round(gridSize / (gridSize > 40 ? 2.0 : 0.5))));
+  const gridHelper = new THREE.GridHelper(gridSize, gridDivs, 0xd4c4ae, 0xe4d9c8);
+  gridHelper.rotation.x = Math.PI / 2; // XY plane for Z-up
   gridHelper.position.copy(floorCenterW);
   state.gridHelper = gridHelper;
-  scene.add(gridHelper);
+  sceneContentGroup.add(gridHelper);
 
-  // Load complete Stage 5 GLB (never append query params to blob: URLs!)
+  // Load complete Stage 5 GLB via abortable fetch + parseAsync so rapid scene switching never leaves stale walls/floor
   loadingText.textContent = `正在加载场景 ${data.scene_id} 的 3D 建筑 + 家具模型...`;
   const loader = new GLTFLoader();
   const glbVer = data.glb_version || Date.now();
   const glbFetchUrl = data.glb_url.startsWith('blob:')
     ? data.glb_url
     : `${data.glb_url}${data.glb_url.includes('?') ? '&' : '?'}v=${encodeURIComponent(glbVer)}`;
-  const gltf = await loader.loadAsync(glbFetchUrl);
+  const glbResp = await fetch(glbFetchUrl, { signal });
+  if (loadSeq !== _sceneLoadSeq) return;
+  if (!glbResp.ok) throw new Error(`3D 模型加载失败 (HTTP ${glbResp.status})`);
+  const glbBuf = await glbResp.arrayBuffer();
+  if (loadSeq !== _sceneLoadSeq) return;
+  const gltf = await loader.parseAsync(glbBuf, '');
+  if (loadSeq !== _sceneLoadSeq) {
+    disposeObject3D(gltf.scene);
+    return;
+  }
 
   gltf.scene.traverse(node => {
     if (!node.isMesh) return;
@@ -2041,8 +2130,16 @@ async function renderLoadedScenePayload(data, { isLocalZip = false, updateUrl = 
     }
   });
 
+  if (loadSeq !== _sceneLoadSeq) {
+    disposeObject3D(gltf.scene);
+    return;
+  }
+  if (state.sceneRoot) {
+    sceneContentGroup.remove(state.sceneRoot);
+    disposeObject3D(state.sceneRoot);
+  }
   state.sceneRoot = gltf.scene;
-  scene.add(gltf.scene);
+  sceneContentGroup.add(gltf.scene);
   rebuildFloatingLabels();
   applyWallMode(state.wallMode);
   applyCameraPreset('dollhouse');
@@ -2073,29 +2170,42 @@ async function loadSceneById(sceneId) {
     return;
   }
   loadingOverlay.classList.remove('hidden');
+  const { loadSeq, signal } = beginSceneLoad();
   try {
-    clearCurrentScene();
-    loadingText.textContent = `正在加载场景 ${sceneId || ''} 的元数据与 Qwen4 语义...`;
+    loadingText.textContent = `正在加载场景 ${sceneId || ''} 的三维数据与物体档案...`;
     let data;
     if (state.isStaticMode) {
       const rec = state.scenesList.find(s => s.scene_id === sceneId) || state.scenesList[0];
       if (!rec) {
-        loadingOverlay.classList.add('hidden');
-        if (staticWelcomeOverlay) staticWelcomeOverlay.classList.remove('hidden');
+        if (loadSeq === _sceneLoadSeq) {
+          loadingOverlay.classList.add('hidden');
+          if (staticWelcomeOverlay) staticWelcomeOverlay.classList.remove('hidden');
+        }
         return;
       }
       const payloadUrl = rec.payload_url || `${rec.path}/scene_payload.json`;
-      const resp = await fetch(payloadUrl);
+      const resp = await fetch(payloadUrl, { signal });
+      if (loadSeq !== _sceneLoadSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status} (${payloadUrl})`);
       data = hydrateStaticPayloadUrls(await resp.json(), rec.path || `demos/${rec.scene_id}`);
     } else {
-      const url = sceneId ? `/api/scenes/${encodeURIComponent(sceneId)}` : '/api/scene';
-      const resp = await fetch(url);
+      const tok = getTokenForScene(sceneId);
+      const baseUrl = sceneId ? `/api/scenes/${encodeURIComponent(sceneId)}` : '/api/scene';
+      const url = tok ? `${baseUrl}?token=${encodeURIComponent(tok)}` : baseUrl;
+      const resp = await fetch(url, { headers: getBrowserJobTokensHeader(), signal });
+      if (loadSeq !== _sceneLoadSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       data = await resp.json();
+      if (loadSeq !== _sceneLoadSeq) return;
+      if (tok) {
+        state.currentSceneToken = tok;
+        state.sceneTokens.set(data.scene_id, tok);
+      }
     }
-    await renderLoadedScenePayload(data, { isLocalZip: false, updateUrl: true });
+    await renderLoadedScenePayload(data, { isLocalZip: false, updateUrl: true, loadSeq, signal });
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (loadSeq !== _sceneLoadSeq) return;
     console.error(err);
     loadingText.textContent = `加载失败：${err.message}`;
   }
@@ -2105,11 +2215,13 @@ async function loadSceneFromZipFile(file, existingLocalId = null) {
   if (!file) return;
   loadingOverlay.classList.remove('hidden');
   if (staticWelcomeOverlay) staticWelcomeOverlay.classList.add('hidden');
+  const { loadSeq, signal } = beginSceneLoad();
   try {
-    clearCurrentScene();
     loadingText.textContent = `正在本地解包 ${file.name} (${(file.size / (1024 * 1024)).toFixed(1)} MB)...`;
     const buf = await file.arrayBuffer();
+    if (loadSeq !== _sceneLoadSeq) return;
     const entries = await parseZipArrayBuffer(buf);
+    if (loadSeq !== _sceneLoadSeq) return;
 
     const findEntry = (...candidates) => {
       for (const c of candidates) {
@@ -2214,10 +2326,14 @@ async function loadSceneFromZipFile(file, existingLocalId = null) {
       sceneSelect.value = localKey;
     }
 
-    await renderLoadedScenePayload(data, { isLocalZip: true, updateUrl: false });
+    if (loadSeq !== _sceneLoadSeq) return;
+    await renderLoadedScenePayload(data, { isLocalZip: true, updateUrl: false, loadSeq, signal });
+    if (loadSeq !== _sceneLoadSeq) return;
     state.currentSceneId = localKey;
     showToast(`已从本地加载「${file.name}」（纯浏览器离线解析，未上传）`);
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    if (loadSeq !== _sceneLoadSeq) return;
     console.error(err);
     loadingText.textContent = `本地地图包加载失败：${err.message}`;
     showToast(`地图包加载失败：${err.message}`, true);
@@ -2226,13 +2342,16 @@ async function loadSceneFromZipFile(file, existingLocalId = null) {
 
 async function refreshSceneDropdown(quiet = true) {
   try {
-    const resp = await fetch('/api/scenes');
+    const resp = await fetch('/api/scenes', { headers: getBrowserJobTokensHeader() });
     if (!resp.ok) return null;
     const cat = await resp.json();
     const prevIds = new Set(state.scenesList.map(s => s.scene_id));
     const nextList = cat.scenes || [];
     const added = nextList.filter(s => !prevIds.has(s.scene_id));
     state.scenesList = nextList;
+    for (const s of nextList) {
+      if (s.owner_token) state.sceneTokens.set(s.scene_id, s.owner_token);
+    }
     if (sceneSelect) {
       const curVal = state.currentSceneId || sceneSelect.value;
       const localOpts = [...sceneSelect.options].filter(o => o.value.startsWith('local_zip::'));
@@ -2294,13 +2413,27 @@ async function pollUploadStatus() {
 
 async function init() {
   const params = new URLSearchParams(window.location.search);
+  const urlToken = (params.get('token') || '').trim();
+  const reqScene = params.get('scene');
+  if (urlToken) {
+    state.currentSceneToken = urlToken;
+    if (reqScene) state.sceneTokens.set(reqScene, urlToken);
+  }
   const forceStatic = params.get('static') === '1' || window.location.protocol === 'file:';
+  if (!forceStatic) {
+    try {
+      const cfgResp = await fetch('/api/config');
+      if (cfgResp.ok) {
+        const cfg = await cfgResp.json();
+        state.isPublicMode = Boolean(cfg.public_mode);
+      }
+    } catch (_) {}
+  }
   const cat = forceStatic ? null : await refreshSceneDropdown(true);
   if (cat) {
     state.isStaticMode = false;
-    const reqScene = params.get('scene');
     const initialId =
-      (reqScene && state.scenesList.some(s => s.scene_id === reqScene) ? reqScene : null) ||
+      (reqScene && (state.scenesList.some(s => s.scene_id === reqScene) || urlToken) ? reqScene : null) ||
       cat.default_scene_id ||
       (state.scenesList[0] && state.scenesList[0].scene_id) ||
       null;

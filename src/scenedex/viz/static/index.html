@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SceneDex 场景图鉴 · 3D 语义场景地图工作室 · Qwen4 物体详情与编辑</title>
-  <link rel="stylesheet" href="style.css?v=20261229bundle1" />
+  <title>SceneDex 场景图鉴 · 3D 语义场景地图工作室</title>
+  <link rel="stylesheet" href="style.css?v=20261230fix1" />
 </head>
 <body>
   <header class="topbar">
@@ -83,7 +83,7 @@
       </div>
       <div class="filter-tabs" id="filter-tabs">
         <button class="tab active" data-filter="all">全部 <span id="cnt-all">0</span></button>
-        <button class="tab" data-filter="objects">Qwen物体 <span id="cnt-obj">0</span></button>
+        <button class="tab" data-filter="objects">识别物体 <span id="cnt-obj">0</span></button>
         <button class="tab" data-filter="fixtures">建筑立面 <span id="cnt-fix">0</span></button>
         <button class="tab" data-filter="edited">已修改 <span id="cnt-edit">0</span></button>
       </div>
@@ -129,7 +129,7 @@
       <div class="empty-state" id="empty-state">
         <div class="empty-icon">◇</div>
         <h3>点击 3D 场景中的任意物体</h3>
-        <p>可查看 <b>Qwen4-35B-A3B-FP8</b> 生成的细粒度名称、品牌、OCR 文字、材质、内容物、状态与空间关系，并直接在线修改保存到 <code>scene_graph.json</code>。</p>
+        <p>可查看 AI 自动生成的细粒度名称、品牌、OCR 文字、材质、内容物、状态与空间关系，并支持在线编辑与导出 <code>scene_graph.json</code>。</p>
         <div class="arch-summary" id="arch-summary"></div>
       </div>
 
@@ -159,7 +159,7 @@
               <button type="button" class="mini-btn" id="btn-focus">聚焦视角</button>
               <button type="button" class="mini-btn hd-btn" id="btn-hd-solo" title="孤立放大 360° 检视该物体的高清 UV 贴图与完整网格 (快捷键 H)">HD 孤立检视</button>
               <button type="button" class="mini-btn hidden" id="btn-seek-video" title="跳转到原视频中该物体出现的画面">实拍画面</button>
-              <button type="button" class="mini-btn warn hidden" id="btn-reset">恢复 Qwen 原始标注</button>
+              <button type="button" class="mini-btn warn hidden" id="btn-reset">恢复原始 AI 标注</button>
             </div>
           </div>
         </div>
@@ -383,6 +383,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="app.js?v=20261229bundle1"></script>
+  <script type="module" src="app.js?v=20261230fix1"></script>
 </body>
 </html>

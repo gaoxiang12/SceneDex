@@ -257,14 +257,45 @@ class ARKitScenesDataset(BaseRGBDDataset):
             self.scene_dir / "confidence", ".png"
         )
 
+        # Build candidate RGB stream entries: (timestamp, rgb_path, intr_ts, intr_paths, stream_label)
+        # When `rgb_stream` is auto-selected as sparse `wide`, automatically fill temporal blind spots
+        # (>0.20s from any `wide` frame) using continuous `vga_wide` / `lowres_wide` so objects seen
+        # fully between `wide` bursts (e.g. 60%+ of a scan) are never missed or corner-clipped.
+        stream_entries: list[tuple[float, Path, np.ndarray, list[Path], str]] = [
+            (float(ts), p, intr_ts, intr_paths, rgb_stream_name)
+            for ts, p in zip(rgb_ts, rgb_paths)
+        ]
+        if rgb_stream is None and prefer_highres_rgb and rgb_stream_name == "wide":
+            for supp_rgb, supp_intr in (
+                ("vga_wide", "vga_wide_intrinsics"),
+                ("lowres_wide", "lowres_wide_intrinsics"),
+            ):
+                if not ((self.scene_dir / supp_rgb).is_dir() and (self.scene_dir / supp_intr).is_dir()):
+                    continue
+                s_ts, s_paths = _build_timestamp_index(self.scene_dir / supp_rgb, ".png")
+                if len(s_ts) < max(len(rgb_ts) * 2, len(rgb_ts) + 100):
+                    continue
+                si_ts, si_paths = _build_timestamp_index(self.scene_dir / supp_intr, ".pincam")
+                added_supp = 0
+                for ts_v, p_v in zip(s_ts, s_paths):
+                    if _nearest_index(rgb_ts, float(ts_v), 0.20) is not None:
+                        continue
+                    stream_entries.append((float(ts_v), p_v, si_ts, si_paths, supp_rgb))
+                    added_supp += 1
+                if added_supp > 0:
+                    self.rgb_stream_name = f"{rgb_stream_name}+{supp_rgb}"
+                    stream_entries.sort(key=lambda x: x[0])
+                break
+
         self.frames: list[RGBDFrame] = []
-        for ts, rgb_path in zip(rgb_ts, rgb_paths):
+        seen_fids: set[str] = set()
+        for ts, rgb_path, cur_intr_ts, cur_intr_paths, cur_stream in stream_entries:
             pose_c2w, pose_diff = _interpolate_pose(
                 traj_ts, traj_poses, float(ts), max_gap_s=max_pose_time_diff_s
             )
             if pose_c2w is None:
                 continue
-            intr_idx = _nearest_index(intr_ts, float(ts), max_depth_time_diff_s)
+            intr_idx = _nearest_index(cur_intr_ts, float(ts), max_depth_time_diff_s)
             if intr_idx is None:
                 continue
 
@@ -272,7 +303,7 @@ class ARKitScenesDataset(BaseRGBDDataset):
             conf_path: Path | None = None
             is_hi = False
 
-            if prefer_highres_depth:
+            if prefer_highres_depth and cur_stream == "wide":
                 hi_idx = _nearest_index(hi_depth_ts, float(ts), 0.005)
                 if hi_idx is not None:
                     depth_path = hi_depth_paths[hi_idx]
@@ -289,8 +320,12 @@ class ARKitScenesDataset(BaseRGBDDataset):
             if require_depth and depth_path is None:
                 continue
 
-            intrinsics = load_pincam_intrinsics(intr_paths[intr_idx])
             frame_id = rgb_path.stem.split("_", 1)[1]
+            if frame_id in seen_fids:
+                continue
+            seen_fids.add(frame_id)
+
+            intrinsics = load_pincam_intrinsics(cur_intr_paths[intr_idx])
             self.frames.append(
                 RGBDFrame(
                     frame_id=frame_id,
@@ -305,6 +340,7 @@ class ARKitScenesDataset(BaseRGBDDataset):
                     sky_direction=self.sky_direction,
                     metadata={
                         "pose_time_diff_s": pose_diff,
+                        "rgb_stream": cur_stream,
                     },
                 )
             )
@@ -360,11 +396,14 @@ class ARKitScenesDataset(BaseRGBDDataset):
     def summary(self) -> dict[str, Any]:
         n_hi = sum(1 for f in self.frames if f.is_highres_depth)
         n_lo = sum(1 for f in self.frames if f.depth_path is not None and not f.is_highres_depth)
-        res = (
-            f"{self.frames[0].intrinsics.width}x{self.frames[0].intrinsics.height}"
-            if self.frames
-            else "N/A"
-        )
+        if self.frames:
+            uniq_res = sorted(
+                {(f.intrinsics.width, f.intrinsics.height) for f in self.frames},
+                key=lambda wh: -(wh[0] * wh[1]),
+            )
+            res = "+".join(f"{w}x{h}" for w, h in uniq_res)
+        else:
+            res = "N/A"
         return {
             "dataset": self.dataset_name,
             "scene_id": self.scene_id,

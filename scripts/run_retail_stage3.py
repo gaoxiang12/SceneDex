@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 3 retail multimodal semantic profiling with Qwen3.5-9B across reconstructed 3D snack shelves/racks.
+"""Stage 3 retail multimodal semantic profiling with Qwen4-35B-A3B-FP8 across reconstructed 3D snack shelves/racks.
 
 Supports both retail scenes:
   - White 4-row wooden compartment shelf + Bay D cup noodles (`result/shelf_6dof_20261228_155447`)
@@ -8,7 +8,8 @@ Supports both retail scenes:
 Pipeline:
   1. Curates 1 shelf-context image (cyan target brackets) + up to 3 sharpest, unclipped, diverse
      high-resolution close-up views per SKU (covering both Hunyuan3D bins and cup noodle SKUs).
-  2. Runs multi-GPU sharded Qwen3.5-9B with strict anti-hallucination OCR & retail schema prompting.
+  2. Runs Qwen4-35B-A3B-FP8 (auto-managed local vLLM or external OpenAI-compatible API) with strict
+     anti-hallucination OCR & retail schema prompting.
   3. Merges verified SKU descriptions onto all posed 3D instances with per-instance 3D spatial context,
      updates `shelf_poses_6dof.json`, exports a schema-validated SceneDex `scene_map/scene_graph.json`,
      and renders an interactive dark-mode HTML retail catalog + visual summary QA sheets.
@@ -17,11 +18,15 @@ Pipeline:
 from __future__ import annotations
 
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
+import io
 import json
 import math
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +35,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 
-from scenedex.pipeline.stage3_profiler import parse_vlm_json
+from scenedex.pipeline.stage3_profiler import (
+    DEFAULT_QWEN4_MODEL_DIR,
+    DEFAULT_QWEN4_MODEL_NAME,
+    LocalQwen4Server,
+    parse_vlm_json,
+)
 from scenedex.schema import CameraPoseRecord, OBB3D, ObjectInstance, ObjectProfile, SceneMap
 
 RETAIL_STAGE3_SYSTEM_PROMPT = """You are a meticulous retail merchandising, Chinese/English packaging OCR, and 3D product recognition expert for a semantic SLAM system.
@@ -488,25 +498,13 @@ def prepare_sku_prompt_images(
 
 
 class RetailQwenProfiler:
-    """Local Qwen3.5-9B multimodal profiler tuned for retail snack OCR & product cataloging."""
+    """OpenAI-compatible Qwen4-35B-A3B-FP8 multimodal profiler tuned for retail snack OCR & product cataloging."""
 
-    def __init__(self, model_dir: str | Path, device: str = "cuda") -> None:
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+    def __init__(self, api_base: str, model_name: str = DEFAULT_QWEN4_MODEL_NAME, timeout_s: float = 180.0) -> None:
+        self.api_base = api_base.rstrip("/")
+        self.model_name = model_name
+        self.timeout_s = timeout_s
 
-        self.model_dir = Path(model_dir)
-        self.device = device
-        self.processor = AutoProcessor.from_pretrained(str(self.model_dir), local_files_only=True)
-        self.model = (
-            AutoModelForImageTextToText.from_pretrained(
-                str(self.model_dir),
-                local_files_only=True,
-                dtype=torch.bfloat16,
-            )
-            .to(device)
-            .eval()
-        )
-
-    @torch.inference_mode()
     def profile_sku(
         self,
         spec: dict[str, Any],
@@ -528,28 +526,34 @@ class RetailQwenProfiler:
             f"Images 2-{len(images)} are sharp upscaled close-up crops of this exact SKU from different views/units.\n"
             f"Inspect the packaging carefully, read ONLY genuinely legible Chinese/English text, and output ONLY the required JSON object."
         )
-        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in images]
+        content: list[dict[str, Any]] = []
+        for im in images:
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, format="JPEG", quality=92)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         content.append({"type": "text", "text": user_text})
-        messages = [
-            {"role": "system", "content": RETAIL_STAGE3_SYSTEM_PROMPT},
-            {"role": "user", "content": content},
-        ]
-        tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
-        try:
-            prompt_str = self.processor.apply_chat_template(messages, enable_thinking=False, **tpl_kwargs)
-        except TypeError:
-            prompt_str = self.processor.apply_chat_template(messages, **tpl_kwargs)
-
-        inputs = self.processor(text=[prompt_str], images=images, return_tensors="pt", padding=True).to(self.device)
-        gen_ids = self.model.generate(
-            **inputs,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
+        payload = {
+            "model": self.model_name,
+            "messages": [
+                {"role": "system", "content": RETAIL_STAGE3_SYSTEM_PROMPT},
+                {"role": "user", "content": content},
+            ],
+            "max_tokens": max_new_tokens,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"reasoning_effort": "off", "enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            f"{self.api_base}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
+            method="POST",
         )
-        prompt_len = inputs["input_ids"].shape[1]
-        raw_out = self.processor.batch_decode(gen_ids[:, prompt_len:], skip_special_tokens=True)[0].strip()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=self.timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        msg = body["choices"][0]["message"]
+        raw_out = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
         return parse_vlm_json(raw_out), raw_out
 
 
@@ -916,7 +920,7 @@ def render_retail_catalog_and_sheets(
 
     is_rack = "155426" in scene_id
     title_cn = "5 层网篮零食推车" if is_rack else "4 层木质零食货架 + 桶面区"
-    model_lbl = next(iter(sku_profiles.values()))["model"] if sku_profiles else "Qwen3.5-9B"
+    model_lbl = next(iter(sku_profiles.values()))["model"] if sku_profiles else DEFAULT_QWEN4_MODEL_NAME
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -1040,7 +1044,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle-dir", type=Path, required=True)
     parser.add_argument("--noodle-dir", type=Path, default=None)
-    parser.add_argument("--model-dir", type=Path, default=Path("playground/Pretrained/Qwen3.5-9B"))
+    parser.add_argument("--model-dir", type=Path, default=DEFAULT_QWEN4_MODEL_DIR)
+    parser.add_argument("--api-base", type=str, default="", help="Optional standing OpenAI-compatible vLLM/SGLang API URL (auto-launched via .venv-qwen4 if omitted).")
+    parser.add_argument("--api-model", type=str, default=DEFAULT_QWEN4_MODEL_NAME)
+    parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--shard-idx", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
@@ -1082,40 +1089,52 @@ def main() -> int:
     if not todo:
         return 0
 
-    t0 = time.perf_counter()
-    profiler = RetailQwenProfiler(args.model_dir, device="cuda")
-    model_tag = args.model_dir.name
-    print(f"[RetailStage3 shard {args.shard_idx}] Loaded {model_tag} in {time.perf_counter() - t0:.1f}s.", flush=True)
+    with LocalQwen4Server(
+        api_base=args.api_base,
+        api_model=args.api_model,
+        model_dir=args.model_dir,
+        log_path=out_dir / "qwen4_vllm.log",
+    ) as (resolved_api_base, model_tag):
+        profiler = RetailQwenProfiler(resolved_api_base, model_name=model_tag)
 
-    for k, spec in enumerate(todo):
-        sid = spec["sku_id"]
-        t1 = time.perf_counter()
-        img_paths = paths_map.get(sid, [])
-        if not img_paths:
-            print(f"[RetailStage3 shard {args.shard_idx}] [WARN] No views for {sid}, skipping.", flush=True)
-            continue
-        parsed, raw_out = profiler.profile_sku(spec, img_paths)
-        (per_sku_dir / f"{sid}.json").write_text(
-            json.dumps(
-                {
-                    "sku_id": sid,
-                    "model": model_tag,
-                    "image_paths": [str(p) for p in img_paths],
-                    "parsed": parsed,
-                    "raw_output": raw_out,
-                    "elapsed_s": round(time.perf_counter() - t1, 2),
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        print(
-            f"[RetailStage3 shard {args.shard_idx}] ({k+1}/{len(todo)}) {sid:18s}: "
-            f"'{parsed.get('name_zh', '?')}' / '{parsed.get('fine_grained_name', '?')}' | "
-            f"brand={parsed.get('brand')} ocr={parsed.get('ocr_text', [])[:3]} ({time.perf_counter() - t1:.1f}s)",
-            flush=True,
-        )
+        def _profile_one(k: int, spec: dict[str, Any]) -> None:
+            sid = spec["sku_id"]
+            t1 = time.perf_counter()
+            img_paths = paths_map.get(sid, [])
+            if not img_paths:
+                print(f"[RetailStage3 shard {args.shard_idx}] [WARN] No views for {sid}, skipping.", flush=True)
+                return
+            parsed, raw_out = profiler.profile_sku(spec, img_paths)
+            (per_sku_dir / f"{sid}.json").write_text(
+                json.dumps(
+                    {
+                        "sku_id": sid,
+                        "model": model_tag,
+                        "image_paths": [str(p) for p in img_paths],
+                        "parsed": parsed,
+                        "raw_output": raw_out,
+                        "elapsed_s": round(time.perf_counter() - t1, 2),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            print(
+                f"[RetailStage3 shard {args.shard_idx}] ({k+1}/{len(todo)}) {sid:18s}: "
+                f"'{parsed.get('name_zh', '?')}' / '{parsed.get('fine_grained_name', '?')}' | "
+                f"brand={parsed.get('brand')} ocr={parsed.get('ocr_text', [])[:3]} ({time.perf_counter() - t1:.1f}s)",
+                flush=True,
+            )
+
+        if args.workers > 1 and len(todo) > 1:
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futs = [pool.submit(_profile_one, k, spec) for k, spec in enumerate(todo)]
+                for fut in as_completed(futs):
+                    fut.result()
+        else:
+            for k, spec in enumerate(todo):
+                _profile_one(k, spec)
     return 0
 
 

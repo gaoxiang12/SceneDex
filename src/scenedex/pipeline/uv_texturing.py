@@ -384,9 +384,13 @@ def _select_diverse_bundle_views(
         mp = Path(str(v.get("mask_path", ""))) if v.get("mask_path") else None
         if mp is not None and not mp.is_absolute() and repo_root is not None:
             mp = (repo_root / mp).resolve()
+        dp = Path(str(v.get("depth_path", ""))) if v.get("depth_path") else None
+        if dp is not None and not dp.is_absolute() and repo_root is not None:
+            dp = (repo_root / dp).resolve()
         item = dict(v)
         item["_rgb_path"] = rp
         item["_mask_path"] = mp if (mp is not None and mp.is_file()) else None
+        item["_depth_path"] = dp if (dp is not None and dp.is_file()) else None
         valid.append(item)
 
     if not valid:
@@ -518,6 +522,25 @@ def bake_object_hd_uv_mesh(
                     m_img = cv2.resize(m_img, (W, H), interpolation=cv2.INTER_NEAREST)
                 mask_full = m_img > 127
 
+        # Load aligned real RGB-D depth map (meters) to block foreground occluders (e.g. door/wall)
+        # from projecting their pixels onto occluded amodal object surfaces behind them.
+        depth_full_m: np.ndarray | None = None
+        if vm.get("_depth_path") is not None:
+            dp = Path(vm["_depth_path"])
+            try:
+                if dp.suffix.lower() == ".npy":
+                    d_raw = np.load(str(dp)).astype(np.float32)
+                else:
+                    raw_d = cv2.imread(str(dp), cv2.IMREAD_UNCHANGED)
+                    d_scale = float(vm.get("depth_scale", 1000.0)) or 1000.0
+                    d_raw = raw_d.astype(np.float32) / d_scale if raw_d is not None else None
+                if d_raw is not None:
+                    if d_raw.shape[:2] != (H, W):
+                        d_raw = cv2.resize(d_raw, (W, H), interpolation=cv2.INTER_NEAREST)
+                    depth_full_m = d_raw
+            except Exception:
+                depth_full_m = None
+
         # Project all vertices to determine tight native crop bounds around object
         vc_all = verts @ R_wc.T + t_wc[None, :]
         z_all = vc_all[:, 2]
@@ -557,16 +580,22 @@ def bake_object_hd_uv_mesh(
             continue
 
         # Foreground bleed-fill outside SAM 3 mask so silhouette pixels never sample wall/floor!
+        # Gently erode the seed mask by 2px so dark occluder boundary fringes (e.g. door edge)
+        # inside SAM 3's silhouette border are never smeared across the tile.
         rgb_crop = rgb[cy0:cy1, cx0:cx1]
         if mask_full is not None:
             mask_crop = mask_full[cy0:cy1, cx0:cx1]
             if np.any(mask_crop):
-                fg_pixels = rgb_crop[mask_crop]
+                k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                mask_seed = cv2.erode(mask_crop.astype(np.uint8), k_er, iterations=1) > 0
+                if int(mask_seed.sum()) < max(32, int(0.15 * int(mask_crop.sum()))):
+                    mask_seed = mask_crop
+                fg_pixels = rgb_crop[mask_seed]
                 if len(fg_pixels) > 0:
                     step = max(1, len(fg_pixels) // 400)
                     fallback_rgb_samples.append(fg_pixels[::step])
-                if np.any(~mask_crop):
-                    _, nn_idx = distance_transform_edt(~mask_crop, return_indices=True)
+                if np.any(~mask_seed):
+                    _, nn_idx = distance_transform_edt(~mask_seed, return_indices=True)
                     rgb_filled = rgb_crop[nn_idx[0], nn_idx[1]]
                 else:
                     rgb_filled = rgb_crop
@@ -650,14 +679,41 @@ def bake_object_hd_uv_mesh(
             v_unocc += (zx_j <= (zbuf_m[vx_j, ux_j] + tol_z * 1.45)).astype(np.int32)
         unocc &= v_unocc >= 2
 
-        # SAM 3 mask gating (dilated gently so boundary faces on silhouette stay textured)
+        # Real-world RGB-D foreground occlusion check: if a closer foreground occluder (e.g. a
+        # half-open door or cabinet) sits >8cm in front of the mesh face/vertices, reject projection!
+        if depth_full_m is not None:
+            ui_c_d = np.clip(np.round(uc_c).astype(np.int32), 0, W - 1)
+            vi_c_d = np.clip(np.round(vc_c).astype(np.int32), 0, H - 1)
+            d_obs_c = depth_full_m[vi_c_d, ui_c_d]
+            fg_occ_c = (d_obs_c > 0.10) & (zc_c > (d_obs_c + 0.08))
+            unocc &= ~fg_occ_c
+            # Also reject any triangle that has a vertex clearly behind a foreground occluder
+            for j in range(3):
+                ui_vj = np.clip(np.round(u_f[vi_valid, j]).astype(np.int32), 0, W - 1)
+                vi_vj = np.clip(np.round(v_f[vi_valid, j]).astype(np.int32), 0, H - 1)
+                d_obs_vj = depth_full_m[vi_vj, ui_vj]
+                unocc &= ~((d_obs_vj > 0.10) & (z_f[vi_valid, j] > (d_obs_vj + 0.10)))
+
+        # SAM 3 mask gating (tighter on amodal objects so door/occluder edges never bleed into UV!)
+        amodal_active_view = bool((bundle.get("amodal_prior") or {}).get("active", False))
         if mask_full is not None:
-            dil_r = max(5, int(round(0.025 * max(crop_w, crop_h))))
+            if amodal_active_view:
+                dil_r = max(2, min(8, int(round(0.010 * max(crop_w, crop_h)))))
+            else:
+                dil_r = max(5, int(round(0.025 * max(crop_w, crop_h))))
             k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dil_r + 1, 2 * dil_r + 1))
             mask_dil = cv2.dilate(mask_full.astype(np.uint8), k_dil, iterations=1) > 0
             ui_c = np.clip(np.round(uc_c).astype(np.int32), 0, W - 1)
             vi_c = np.clip(np.round(vc_c).astype(np.int32), 0, H - 1)
             in_mask = mask_dil[vi_c, ui_c]
+            if amodal_active_view:
+                # Require at least 2 of 3 vertices inside the mask so faces straddling an occluder seam stay clean
+                v_in_m = np.zeros(len(vi_valid), dtype=np.int32)
+                for j in range(3):
+                    ui_vj = np.clip(np.round(u_f[vi_valid, j]).astype(np.int32), 0, W - 1)
+                    vi_vj = np.clip(np.round(v_f[vi_valid, j]).astype(np.int32), 0, H - 1)
+                    v_in_m += mask_dil[vi_vj, ui_vj].astype(np.int32)
+                in_mask &= v_in_m >= 2
         else:
             in_mask = np.ones(len(vi_valid), dtype=bool)
 
@@ -753,14 +809,30 @@ def bake_object_hd_uv_mesh(
             ty = np.clip(np.round(((v_px - vm["cy0"]) / float(vm["crop_h"])) * (inner_h - 1)).astype(np.int32), 0, inner_h - 1)
             obs_rgb[sub_pos] = vm["tile"][ty, tx].astype(np.float64)
 
-        # Smoothly propagate observed face colors onto unobserved backsides by 3D proximity
-        k_nn = min(5, len(obs_idx))
-        tree_obs = cKDTree(centroids[obs_idx])
-        _, nn = tree_obs.query(centroids[unseen_idx], k=k_nn)
-        if k_nn == 1:
-            unseen_rgb = obs_rgb[nn]
+        # Smoothly propagate observed face colors onto unobserved backsides by 6D (position + normal) proximity
+        # so multi-material amodal fixtures (e.g. white inner bathtub basin + beige outer tiled apron)
+        # preserve semantic face colors cleanly without bleeding exterior apron colors into the inner basin.
+        has_vcol = (
+            hasattr(mesh.visual, "vertex_colors")
+            and mesh.visual.vertex_colors is not None
+            and len(mesh.visual.vertex_colors) == len(verts)
+        )
+        amodal_active = bool((bundle.get("amodal_prior") or {}).get("active", False))
+        vcol_arr = np.asarray(mesh.visual.vertex_colors)[:, :3].astype(np.float64) if has_vcol else None
+        if amodal_active and vcol_arr is not None and float(np.std(vcol_arr)) > 10.0:
+            # Preserve clean semantic vertex colors on unobserved amodal surfaces
+            unseen_rgb = vcol_arr[faces[unseen_idx]].mean(axis=1)
         else:
-            unseen_rgb = obs_rgb[nn].mean(axis=1)
+            k_nn = min(5, len(obs_idx))
+            pos_scale = max(obj_diag, 0.25)
+            feat_obs = np.hstack([centroids[obs_idx] / pos_scale, 0.45 * fn[obs_idx]])
+            feat_unseen = np.hstack([centroids[unseen_idx] / pos_scale, 0.45 * fn[unseen_idx]])
+            tree_obs = cKDTree(feat_obs)
+            _, nn = tree_obs.query(feat_unseen, k=k_nn)
+            if k_nn == 1:
+                unseen_rgb = obs_rgb[nn]
+            else:
+                unseen_rgb = obs_rgb[nn].mean(axis=1)
 
         # Build representative 32-color palette via luminance-sorted quantiles (fast & deterministic)
         lum = 0.299 * unseen_rgb[:, 0] + 0.587 * unseen_rgb[:, 1] + 0.114 * unseen_rgb[:, 2]
@@ -873,8 +945,169 @@ def bake_object_hd_uv_mesh(
     return textured
 
 
-def compress_glb_images_to_jpeg(glb_path: Path, *, quality: int = 92) -> Path:
-    """Re-encode embedded PNG textures inside a GLB to JPEG in-place to cut file size ~5-8x."""
+def estimate_object_solid_color_rgb(
+    views_bundle: dict[str, Any] | Path | None,
+    mesh_world: trimesh.Trimesh | None = None,
+    *,
+    max_views: int = 6,
+    repo_root: Path | None = None,
+) -> tuple[int, int, int]:
+    """Estimate a single clean, photo-faithful surface albedo RGB from an object's masked views.
+
+    Samples eroded SAM 3 foreground pixels across diverse keyframes (gating out closer RGB-D
+    foreground occluders when depth is available), trims deep cast shadows and specular glare
+    via the `[35th, 88th]` luminance band, and returns a studio-safe median sRGB color.
+    """
+    bundle: dict[str, Any] = {}
+    if isinstance(views_bundle, (str, Path)):
+        bp = Path(views_bundle)
+        if bp.is_file():
+            try:
+                bundle = json.loads(bp.read_text(encoding="utf-8"))
+            except Exception:
+                bundle = {}
+    elif isinstance(views_bundle, dict):
+        bundle = views_bundle
+
+    raw_views = bundle.get("views") or []
+    sel_views = _select_diverse_bundle_views(raw_views, max_views=max_views, repo_root=repo_root)
+    verts_w = (
+        np.asarray(mesh_world.vertices, dtype=np.float64)
+        if (mesh_world is not None and len(mesh_world.vertices) > 0)
+        else None
+    )
+
+    fg_chunks: list[np.ndarray] = []
+    for vm in sel_views:
+        bgr = cv2.imread(str(vm["_rgb_path"]), cv2.IMREAD_COLOR)
+        if bgr is None:
+            continue
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        H, W = rgb.shape[:2]
+
+        mask_full: np.ndarray | None = None
+        if vm.get("_mask_path") is not None:
+            m_img = cv2.imread(str(vm["_mask_path"]), cv2.IMREAD_GRAYSCALE)
+            if m_img is not None:
+                if m_img.shape[:2] != (H, W):
+                    m_img = cv2.resize(m_img, (W, H), interpolation=cv2.INTER_NEAREST)
+                mask_full = m_img > 127
+
+        if mask_full is not None and np.any(mask_full):
+            k_er = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            eroded = cv2.erode(mask_full.astype(np.uint8), k_er, iterations=1) > 0
+            use_mask = eroded if int(eroded.sum()) >= max(40, int(0.15 * int(mask_full.sum()))) else mask_full
+
+            # Exclude closer foreground occluders (e.g. door edge) using real RGB-D depth when available
+            if vm.get("_depth_path") is not None and verts_w is not None and "T_cw" in vm:
+                try:
+                    dp = Path(vm["_depth_path"])
+                    if dp.suffix.lower() == ".npy":
+                        d_raw = np.load(str(dp)).astype(np.float32)
+                    else:
+                        raw_d = cv2.imread(str(dp), cv2.IMREAD_UNCHANGED)
+                        d_scale = float(vm.get("depth_scale", 1000.0)) or 1000.0
+                        d_raw = raw_d.astype(np.float32) / d_scale if raw_d is not None else None
+                    if d_raw is not None:
+                        if d_raw.shape[:2] != (H, W):
+                            d_raw = cv2.resize(d_raw, (W, H), interpolation=cv2.INTER_NEAREST)
+                        T_cw = np.asarray(vm["T_cw"], dtype=np.float64)
+                        vc = verts_w @ T_cw[:3, :3].T + T_cw[:3, 3][None, :]
+                        z_pos = vc[:, 2]
+                        z_pos = z_pos[z_pos > 0.10]
+                        if len(z_pos) > 0:
+                            z_obj_min = float(np.percentile(z_pos, 2.0))
+                            unocc_m = use_mask & ~((d_raw > 0.10) & (d_raw < (z_obj_min - 0.10)))
+                            if int(unocc_m.sum()) >= 32:
+                                use_mask = unocc_m
+                except Exception:
+                    pass
+            pix = rgb[use_mask]
+        else:
+            xyxy = vm.get("xyxy")
+            if xyxy and len(xyxy) == 4:
+                x0, y0, x1, y1 = [int(round(float(c))) for c in xyxy]
+                x0, x1 = max(0, min(W - 1, x0)), max(0, min(W, x1))
+                y0, y1 = max(0, min(H - 1, y0)), max(0, min(H, y1))
+                bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+                cx0, cx1 = x0 + bw // 4, max(x0 + bw // 4 + 1, x1 - bw // 4)
+                cy0, cy1 = y0 + bh // 4, max(y0 + bh // 4 + 1, y1 - bh // 4)
+                pix = rgb[cy0:cy1, cx0:cx1].reshape(-1, 3)
+            else:
+                pix = np.zeros((0, 3), dtype=np.uint8)
+
+        if len(pix) > 0:
+            step = max(1, len(pix) // 600)
+            fg_chunks.append(pix[::step])
+
+    if fg_chunks:
+        all_fg = np.concatenate(fg_chunks, axis=0).astype(np.float64)
+        lum = 0.299 * all_fg[:, 0] + 0.587 * all_fg[:, 1] + 0.114 * all_fg[:, 2]
+        # Use upper-mid well-lit foreground band [55%, 90%] to avoid indoor shadow darkening & glare
+        lo, hi = np.percentile(lum, [55.0, 90.0])
+        mid = all_fg[(lum >= lo) & (lum <= hi)]
+        col = np.median(mid if len(mid) >= 16 else all_fg, axis=0)
+    elif (
+        mesh_world is not None
+        and hasattr(mesh_world.visual, "vertex_colors")
+        and mesh_world.visual.vertex_colors is not None
+        and len(mesh_world.visual.vertex_colors) == len(mesh_world.vertices)
+    ):
+        col = np.median(np.asarray(mesh_world.visual.vertex_colors)[:, :3].astype(np.float64), axis=0)
+    else:
+        col = np.array([196.0, 192.0, 186.0], dtype=np.float64)
+
+    # Keep dark surfaces readable (avoid crushed pure black) and highlights gentle under PBR lighting
+    col = np.clip(np.round(col), 24.0, 246.0).astype(int)
+    return (int(col[0]), int(col[1]), int(col[2]))
+
+
+def bake_object_solid_color_mesh(
+    mesh_world: trimesh.Trimesh,
+    views_bundle: dict[str, Any] | Path | None = None,
+    *,
+    max_views: int = 6,
+    color_rgb: tuple[int, int, int] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[trimesh.Trimesh, tuple[int, int, int]]:
+    """Return a clean uniform single-color PBR mesh shaded close to the object's real photo color.
+
+    Removes patchy photo-projected UV atlases and assigns a harmonious uniform sRGB vertex color
+    with smooth outward vertex normals so WebGL studio PBR lighting renders clean 3D geometry.
+    """
+    if len(mesh_world.faces) == 0 or len(mesh_world.vertices) == 0:
+        rgb = color_rgb or (196, 192, 186)
+        return mesh_world, rgb
+
+    rgb = (
+        tuple(int(np.clip(c, 0, 255)) for c in color_rgb)
+        if color_rgb is not None
+        else estimate_object_solid_color_rgb(views_bundle, mesh_world, max_views=max_views, repo_root=repo_root)
+    )
+    verts = np.asarray(mesh_world.vertices, dtype=np.float32).copy()
+    faces = np.asarray(mesh_world.faces, dtype=np.int64).copy()
+    clean = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    try:
+        if clean.is_watertight and float(clean.volume) < 0.0:
+            clean.invert()
+    except Exception:
+        pass
+    rgba = np.array([rgb[0], rgb[1], rgb[2], 255], dtype=np.uint8)
+    clean.visual = trimesh.visual.ColorVisuals(
+        mesh=clean,
+        vertex_colors=np.tile(rgba, (len(clean.vertices), 1)),
+    )
+    _ = clean.vertex_normals
+    return clean, rgb
+
+
+def compress_glb_images_to_jpeg(
+    glb_path: Path,
+    *,
+    quality: int = 92,
+    max_image_dim: int | None = None,
+) -> Path:
+    """Re-encode embedded textures inside a GLB to JPEG in-place (with optional max-dim downscale for whole-floor WebGL)."""
     from pygltflib import GLTF2
 
     gltf = GLTF2.load(str(glb_path))
@@ -885,27 +1118,31 @@ def compress_glb_images_to_jpeg(glb_path: Path, *, quality: int = 92) -> Path:
     if not old_blob:
         return glb_path
 
-    # Identify bufferViews belonging to PNG images
-    png_bv_to_imgs: dict[int, list[int]] = {}
+    # Identify bufferViews belonging to PNG images (or all images when max_image_dim resize is requested)
+    bv_to_imgs: dict[int, list[int]] = {}
     for img_i, img in enumerate(gltf.images):
-        if img.bufferView is not None and (img.mimeType == "image/png" or img.mimeType is None):
-            png_bv_to_imgs.setdefault(img.bufferView, []).append(img_i)
+        if img.bufferView is None:
+            continue
+        if max_image_dim is not None or img.mimeType == "image/png" or img.mimeType is None:
+            bv_to_imgs.setdefault(img.bufferView, []).append(img_i)
 
-    if not png_bv_to_imgs:
+    if not bv_to_imgs:
         return glb_path
 
-    # Rebuild binary blob with every bufferView 4-byte aligned and PNGs re-encoded as JPEG
+    # Rebuild binary blob with every bufferView 4-byte aligned and textures re-encoded as JPEG
     new_chunks: list[bytes] = []
     cur_offset = 0
     for bv_i, bv in enumerate(gltf.bufferViews):
         start = bv.byteOffset or 0
         raw = old_blob[start : start + bv.byteLength]
-        if bv_i in png_bv_to_imgs:
+        if bv_i in bv_to_imgs:
             pil = Image.open(io.BytesIO(raw)).convert("RGB")
+            if max_image_dim is not None and max(pil.size) > int(max_image_dim):
+                pil.thumbnail((int(max_image_dim), int(max_image_dim)), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             pil.save(buf, format="JPEG", quality=quality, subsampling=0, optimize=True)
             raw = buf.getvalue()
-            for img_i in png_bv_to_imgs[bv_i]:
+            for img_i in bv_to_imgs[bv_i]:
                 gltf.images[img_i].mimeType = "image/jpeg"
 
         # 4-byte alignment per glTF 2.0 spec

@@ -12,6 +12,7 @@ __pycache__/
 data/
 outputs/
 result/
+result_public/
 playground/
 .local/
 .cache/

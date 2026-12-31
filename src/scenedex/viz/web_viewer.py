@@ -65,7 +65,7 @@ def _infer_room_type_zh(scene_map: SceneMap) -> str:
     has_living = bool(cats & {"sofa", "couch", "coffee table", "tv"})
     has_bed = bool(cats & {"bed", "pillow", "nightstand"})
     has_bath = bool(cats & {"toilet", "bathtub", "shower"})
-    has_desk = bool(cats & {"desk", "monitor", "computer"})
+    has_desk = bool(cats & {"desk", "monitor", "computer", "laptop", "3d printer", "printer"})
     has_dining = bool(cats & {"dining table", "table"})
 
     if has_kitchen and has_living:
@@ -855,6 +855,117 @@ class _RobustThreadingHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+def _append_query_token(url: str | None, token: str) -> str | None:
+    if not url or not token:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}token={token}"
+
+
+_PUBLIC_SAFE_META_KEYS = {
+    "title",
+    "source_type",
+    "scene_type",
+    "room_type_zh",
+    "video_start_ts",
+    "stage5_room_area_m2",
+    "stage5_num_walls",
+    "stage5_num_doors",
+    "stage5_num_windows",
+    "stage5_floor_z_m",
+    "stage5_ceiling_z_m",
+    "stage5_manhattan_yaw_deg",
+    "stage5_total_objects",
+}
+
+_PUBLIC_SAFE_OBJ_EXTRA_KEYS = {
+    "name_zh",
+    "description_zh",
+    "stage5_fixture",
+    "hd_uv_textured",
+    "user_edited",
+    "user_edited_at",
+}
+
+
+def _sanitize_valuation_summary(vs: Any) -> Any:
+    if not isinstance(vs, dict):
+        return vs
+    out = dict(vs)
+    out.pop("model", None)
+    out.pop("dataset", None)
+    return out
+
+
+def _sanitize_public_scene_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist-filter scene metadata and object extras in public mode so no internal models leak."""
+    out = dict(payload)
+    if out.get("dataset") != "phone_video":
+        out["dataset"] = "demo_scene"
+
+    raw_meta = out.get("metadata") or {}
+    meta: dict[str, Any] = {k: raw_meta[k] for k in _PUBLIC_SAFE_META_KEYS if k in raw_meta}
+    if isinstance(raw_meta.get("valuation_summary"), dict):
+        meta["valuation_summary"] = _sanitize_valuation_summary(raw_meta["valuation_summary"])
+    out["metadata"] = meta
+
+    if isinstance(out.get("valuation_summary"), dict):
+        out["valuation_summary"] = _sanitize_valuation_summary(out["valuation_summary"])
+
+    clean_objs = []
+    for o in out.get("objects") or []:
+        oc = dict(o)
+        prof = dict(oc.get("profile") or {})
+        if prof.get("source") and prof["source"] != "user_edited":
+            prof["source"] = "ai_profile"
+        if isinstance(prof.get("price_estimate"), dict):
+            pe = dict(prof["price_estimate"])
+            pe.pop("model", None)
+            if isinstance(pe.get("rationale"), str):
+                pe["rationale"] = re.sub(
+                    r"(Qwen4[^\s，。,、)]*|Qwen3[^\s，。,、)]*|SAM\s*3|DINOv3|Hunyuan3D[^\s，。,、)]*|Metric6D[^\s，。,、)]*|SpatialLM[^\s，。,、)]*|TripoSG|SigLIP\s*2|DA3[^\s，。,、)]*)",
+                    "AI",
+                    pe["rationale"],
+                    flags=re.IGNORECASE,
+                )
+            prof["price_estimate"] = pe
+        oc["profile"] = prof
+
+        raw_ex = oc.get("extra") or {}
+        oc["extra"] = {k: raw_ex[k] for k in _PUBLIC_SAFE_OBJ_EXTRA_KEYS if k in raw_ex}
+        clean_objs.append(oc)
+    out["objects"] = clean_objs
+    return out
+
+
+def _attach_token_to_payload(payload: dict[str, Any], token: str) -> dict[str, Any]:
+    if not token:
+        return payload
+    payload = dict(payload)
+    payload["glb_url"] = _append_query_token(payload.get("glb_url"), token)
+    payload["videos"] = [
+        {**v, "url": _append_query_token(v.get("url"), token)}
+        for v in (payload.get("videos") or [])
+    ]
+    new_objs = []
+    for o in payload.get("objects") or []:
+        oc = dict(o)
+        if oc.get("thumb_url"):
+            oc["thumb_url"] = _append_query_token(oc["thumb_url"], token)
+        if isinstance(oc.get("photos"), list):
+            oc["photos"] = [
+                {
+                    **ph,
+                    "crop_url": _append_query_token(ph.get("crop_url"), token),
+                    "frame_url": _append_query_token(ph.get("frame_url"), token),
+                }
+                for ph in oc["photos"]
+            ]
+        new_objs.append(oc)
+    payload["objects"] = new_objs
+    return payload
+
+
 def create_viewer_server(
     stage5_dir: str | Path | None = None,
     host: str = "0.0.0.0",
@@ -865,8 +976,23 @@ def create_viewer_server(
     jobs_dir: str | Path | None = None,
     enable_upload: bool = False,
     allowed_gpus: list[int] | None = None,
-    max_upload_mb: int = 500,
+    gpus_per_job: int = 4,
+    max_concurrent_jobs: int = 1,
+    max_upload_mb: int = 0,
     access_code: str = "",
+    public_mode: bool = False,
+    trust_proxy: bool = False,
+    strict_gpu_queue: bool | None = None,
+    max_queue_size: int = 0,
+    max_active_per_ip: int = 0,
+    max_jobs_per_ip_hour: int = 0,
+    min_free_disk_gb: float = 0.0,
+    retention_hours: float = 0.0,
+    upload_ttl_minutes: float = 60.0,
+    job_timeout_minutes: float = 0.0,
+    validate_video: bool | None = None,
+    gpu_max_used_mib: int = 12288,
+    gpu_probe_fn: Callable[[list[int] | None], list[dict[str, Any]]] | None = None,
     vlm_api_base: str = "",
     vlm_api_model: str = "",
     auto_start_worker: bool = True,
@@ -893,8 +1019,22 @@ def create_viewer_server(
             vlm_api_base=vlm_api_base,
             vlm_api_model=vlm_api_model,
             allowed_gpus=allowed_gpus,
+            gpus_per_job=gpus_per_job,
+            max_concurrent_jobs=max_concurrent_jobs,
             max_upload_mb=max_upload_mb,
             access_code=access_code,
+            public_mode=public_mode,
+            strict_gpu_queue=strict_gpu_queue,
+            max_queue_size=max_queue_size,
+            max_active_per_ip=max_active_per_ip,
+            max_jobs_per_ip_hour=max_jobs_per_ip_hour,
+            min_free_disk_gb=min_free_disk_gb,
+            retention_hours=retention_hours,
+            upload_ttl_minutes=upload_ttl_minutes,
+            job_timeout_minutes=job_timeout_minutes,
+            validate_video=validate_video,
+            gpu_max_used_mib=gpu_max_used_mib,
+            gpu_probe_fn=gpu_probe_fn,
             on_scene_ready=lambda _sid: catalog.refresh(),
             auto_start_worker=auto_start_worker,
         )
@@ -1028,12 +1168,91 @@ def create_viewer_server(
                 remaining -= len(buf)
             return b"".join(chunks)
 
+        def _client_ip(self) -> str:
+            if trust_proxy:
+                real_ip = (self.headers.get("X-Real-IP") or "").strip()
+                if real_ip:
+                    return real_ip
+                xff = (self.headers.get("X-Forwarded-For") or "").strip()
+                if xff:
+                    return xff.split(",")[0].strip()
+            return str(self.client_address[0] if self.client_address else "")
+
+        def _is_admin(self) -> bool:
+            if not public_mode:
+                return True
+            if job_manager is not None and job_manager.access_code:
+                hdr_code = self.headers.get("X-Access-Code")
+                return job_manager.check_access_code(hdr_code)
+            return False
+
+        def _get_single_token(self, parsed: Any) -> str:
+            hdr_tok = (self.headers.get("X-Job-Token") or "").strip()
+            if hdr_tok:
+                return hdr_tok
+            qs = parse_qs(parsed.query)
+            return str((qs.get("token") or [""])[0]).strip()
+
+        def _get_tokens_list(self, parsed: Any) -> list[str]:
+            toks: list[str] = []
+            single = self._get_single_token(parsed)
+            if single:
+                toks.append(single)
+            hdr_multi = (self.headers.get("X-Job-Tokens") or "").strip()
+            if hdr_multi:
+                toks.extend(p.strip() for p in hdr_multi.split(",") if p.strip())
+            qs = parse_qs(parsed.query)
+            for item in qs.get("tokens") or []:
+                toks.extend(p.strip() for p in item.split(",") if p.strip())
+            # Deduplicate preserving order
+            seen: set[str] = set()
+            out: list[str] = []
+            for t in toks:
+                if t and t not in seen:
+                    seen.add(t)
+                    out.append(t)
+            return out
+
         def _check_upload_auth(self, body_code: str | None = None) -> bool:
             assert job_manager is not None
+            if public_mode:
+                return True
             hdr_code = self.headers.get("X-Access-Code")
             if job_manager.check_access_code(hdr_code or body_code):
                 return True
             self._send_json({"error": "访问口令错误或未提供"}, status=HTTPStatus.UNAUTHORIZED)
+            return False
+
+        def _check_job_owner(self, job_id: str, parsed: Any) -> bool:
+            assert job_manager is not None
+            if not public_mode or self._is_admin():
+                return True
+            for tok in self._get_tokens_list(parsed):
+                if job_manager.verify_job_token(job_id, tok):
+                    return True
+            self._send_json(
+                {"error": "无权访问或操作该任务（缺少有效私密令牌）"},
+                status=HTTPStatus.FORBIDDEN,
+            )
+            return False
+
+        def _can_access_scene(self, scene_id: str, parsed: Any) -> tuple[bool, str]:
+            if not public_mode or self._is_admin():
+                return True, ""
+            if job_manager is not None and job_manager.is_job_scene(scene_id):
+                for tok in self._get_tokens_list(parsed):
+                    if job_manager.verify_scene_token(scene_id, tok):
+                        return True, tok
+                return False, ""
+            return True, ""
+
+        def _check_write_allowed(self) -> bool:
+            if not public_mode or self._is_admin():
+                return True
+            self._send_json(
+                {"error": "公网演示模式为只读（可在浏览器中编辑后点击「导出 JSON」保存到本地）"},
+                status=HTTPStatus.FORBIDDEN,
+            )
             return False
 
         def do_OPTIONS(self) -> None:
@@ -1043,7 +1262,7 @@ def create_viewer_server(
                 status=HTTPStatus.NO_CONTENT,
                 extra_headers={
                     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS",
-                    "Access-Control-Allow-Headers": "Content-Type, X-Access-Code",
+                    "Access-Control-Allow-Headers": "Content-Type, X-Access-Code, X-Job-Token, X-Job-Tokens",
                 },
             )
 
@@ -1079,40 +1298,90 @@ def create_viewer_server(
                 return
             self._send_json({"error": f"Not found: {subpath}"}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
 
+        def _public_queue_payload(self) -> dict[str, Any] | None:
+            if job_manager is None:
+                return None
+            q = job_manager.get_queue_status()
+            if not public_mode or self._is_admin():
+                return q
+            gp = q.get("gpu_pool") or {}
+            max_q = int(q.get("max_queue_size") or 0)
+            active = int(q.get("active_count") or 0)
+            if max_q > 0 and active >= max_q:
+                availability = "full"
+            elif int(gp.get("idle") or 0) > 0:
+                availability = "ready"
+            else:
+                availability = "busy"
+            return {
+                "uploading_count": q["uploading_count"],
+                "queued_count": q["queued_count"],
+                "running_count": q["running_count"],
+                "active_count": active,
+                "max_queue_size": max_q,
+                "availability": availability,
+            }
+
         def _handle_get_or_head(self, head_only: bool = False) -> None:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
 
             if path == "/api/health":
                 summary = catalog.list_scenes()
+                pub_scenes = summary["scenes"]
+                if public_mode and job_manager is not None:
+                    priv = job_manager.get_all_job_scene_ids()
+                    pub_scenes = [s for s in pub_scenes if s["scene_id"] not in priv]
                 self._send_json(
                     {
                         "status": "ok",
-                        "scene_id": summary["default_scene_id"],
-                        "num_scenes": len(summary["scenes"]),
+                        "scene_id": pub_scenes[0]["scene_id"] if pub_scenes else summary["default_scene_id"],
+                        "num_scenes": len(pub_scenes),
                         "upload_enabled": job_manager is not None,
+                        "public_mode": public_mode,
+                        "queue": self._public_queue_payload(),
                     },
                     head_only=head_only,
                 )
                 return
             if path == "/api/config":
-                self._send_json(
-                    {
-                        "upload_enabled": job_manager is not None,
-                        "requires_access_code": bool(job_manager and job_manager.access_code),
-                        "max_upload_mb": (job_manager.max_upload_bytes // (1024 * 1024)) if job_manager else 0,
-                    },
-                    head_only=head_only,
-                )
+                cfg_payload: dict[str, Any] = {
+                    "upload_enabled": job_manager is not None,
+                    "public_mode": public_mode,
+                    "requires_access_code": bool((not public_mode) and job_manager and job_manager.access_code),
+                    "max_upload_mb": (
+                        job_manager.max_upload_bytes // (1024 * 1024)
+                        if (job_manager and job_manager.max_upload_bytes > 0)
+                        else 0
+                    ),
+                    "max_queue_size": job_manager.max_queue_size if job_manager else 0,
+                    "retention_hours": job_manager.retention_hours if job_manager else 0,
+                    "queue": self._public_queue_payload(),
+                }
+                if not public_mode or self._is_admin():
+                    cfg_payload["max_concurrent_jobs"] = job_manager.max_concurrent_jobs if job_manager else 0
+                    cfg_payload["gpus_per_job"] = job_manager.gpus_per_job if job_manager else 0
+                    cfg_payload["allowed_gpus"] = job_manager.allowed_gpus if job_manager else None
+                self._send_json(cfg_payload, head_only=head_only)
                 return
             if path == "/api/jobs":
                 if job_manager is None:
-                    self._send_json({"jobs": [], "active_count": 0, "upload_enabled": False}, head_only=head_only)
+                    self._send_json({"jobs": [], "active_count": 0, "upload_enabled": False, "public_mode": public_mode}, head_only=head_only)
                     return
-                jobs = job_manager.list_jobs()
-                active = sum(1 for j in jobs if j["status"] in {"uploading", "queued", "running"})
+                q_public = self._public_queue_payload()
+                assert q_public is not None
+                if public_mode and not self._is_admin():
+                    jobs = job_manager.list_jobs_for_tokens(self._get_tokens_list(parsed))
+                else:
+                    jobs = job_manager.list_jobs()
                 self._send_json(
-                    {"jobs": jobs, "active_count": active, "upload_enabled": True},
+                    {
+                        "jobs": jobs,
+                        "active_count": q_public["active_count"],
+                        "upload_enabled": True,
+                        "public_mode": public_mode,
+                        "queue": q_public,
+                    },
                     head_only=head_only,
                 )
                 return
@@ -1121,8 +1390,13 @@ def create_viewer_server(
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                     return
                 jid = path[len("/api/jobs/"):].strip("/")
+                if not self._check_job_owner(jid, parsed):
+                    return
                 try:
-                    self._send_json(job_manager.get_job(jid, include_log=True), head_only=head_only)
+                    self._send_json(
+                        job_manager.get_job(jid, include_log=True, include_token=public_mode),
+                        head_only=head_only,
+                    )
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                 return
@@ -1133,6 +1407,8 @@ def create_viewer_server(
                 rest = path[len("/job_assets/"):]
                 if "/" in rest:
                     jid, fname = rest.split("/", 1)
+                    if not self._check_job_owner(jid, parsed):
+                        return
                     try:
                         asset = job_manager.get_job_asset_path(jid, fname)
                         if asset is not None:
@@ -1143,16 +1419,55 @@ def create_viewer_server(
                         self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                     return
             if path == "/api/scenes":
-                self._send_json(catalog.list_scenes(), head_only=head_only)
+                cat = catalog.list_scenes()
+                if public_mode and not self._is_admin() and job_manager is not None:
+                    priv_ids = job_manager.get_all_job_scene_ids()
+                    my_tokens_map = job_manager.list_scene_tokens_map(self._get_tokens_list(parsed))
+                    filtered = []
+                    for s in cat["scenes"]:
+                        sid = s["scene_id"]
+                        if sid in priv_ids:
+                            if sid not in my_tokens_map:
+                                continue
+                            sc = dict(s)
+                            sc["is_private_mine"] = True
+                            sc["owner_token"] = my_tokens_map[sid]
+                            sc["label"] = f"🔒 {sc['label']}"
+                        else:
+                            sc = dict(s)
+                        if sc.get("source_type") != "phone_video":
+                            sc["source_type"] = "demo_scene"
+                        if isinstance(sc.get("valuation_summary"), dict):
+                            sc["valuation_summary"] = _sanitize_valuation_summary(sc["valuation_summary"])
+                        filtered.append(sc)
+                    def_id = cat["default_scene_id"]
+                    if def_id in priv_ids or not any(s["scene_id"] == def_id for s in filtered):
+                        pub_only = [s["scene_id"] for s in filtered if not s.get("is_private_mine")]
+                        def_id = pub_only[0] if pub_only else (filtered[0]["scene_id"] if filtered else None)
+                    cat = {"default_scene_id": def_id, "scenes": filtered}
+                self._send_json(cat, head_only=head_only)
                 return
             if path == "/api/scene":
                 try:
-                    self._send_json(catalog.get_store().get_scene_payload(scoped=False), head_only=head_only)
+                    store = catalog.get_store()
+                    allowed, tok = self._can_access_scene(store.scene_id, parsed)
+                    if not allowed:
+                        self._send_json({"error": "无权访问该私有场景"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                        return
+                    payload = store.get_scene_payload(scoped=False)
+                    if public_mode and not self._is_admin():
+                        payload = _sanitize_public_scene_payload(payload)
+                    payload = _attach_token_to_payload(payload, tok)
+                    self._send_json(payload, head_only=head_only)
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                 return
             if path == "/api/export":
                 store = catalog.get_store()
+                allowed, _ = self._can_access_scene(store.scene_id, parsed)
+                if not allowed:
+                    self._send_json({"error": "无权访问该私有场景"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                    return
                 raw = store.export_raw_json()
                 self._send_bytes(
                     raw,
@@ -1167,6 +1482,10 @@ def create_viewer_server(
 
                     qs = parse_qs(parsed.query)
                     store = catalog.get_store()
+                    allowed, _ = self._can_access_scene(store.scene_id, parsed)
+                    if not allowed:
+                        self._send_json({"error": "无权访问该私有场景"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                        return
                     raw = export_scene_bundle_bytes(
                         store,
                         include_video=(qs.get("no_video") or ["0"])[0] not in {"1", "true"},
@@ -1185,13 +1504,26 @@ def create_viewer_server(
                     self._send_json({"error": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR, head_only=head_only)
                 return
 
-            # Multi-scene APIs: /api/scenes/<scene_id>, /export, and /objects/<iid>/photos
+            # Multi-scene APIs: /api/scenes/<scene_id>, /export, /bundle.zip, and /objects/<iid>/photos
             if path.startswith("/api/scenes/"):
                 parts = [p for p in path[len("/api/scenes/"):].split("/") if p]
+                if len(parts) >= 1:
+                    allowed, tok = self._can_access_scene(parts[0], parsed)
+                    if not allowed:
+                        self._send_json(
+                            {"error": "无权访问该私有场景（请使用提交任务后生成的私密链接）"},
+                            status=HTTPStatus.FORBIDDEN,
+                            head_only=head_only,
+                        )
+                        return
                 if len(parts) == 1:
                     try:
                         store = catalog.get_store(parts[0])
-                        self._send_json(store.get_scene_payload(scoped=True), head_only=head_only)
+                        payload = store.get_scene_payload(scoped=True)
+                        if public_mode and not self._is_admin():
+                            payload = _sanitize_public_scene_payload(payload)
+                        payload = _attach_token_to_payload(payload, tok)
+                        self._send_json(payload, head_only=head_only)
                     except KeyError as e:
                         self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                     return
@@ -1234,7 +1566,20 @@ def create_viewer_server(
                 if len(parts) == 4 and parts[1] == "objects" and parts[3] == "photos":
                     try:
                         store = catalog.get_store(parts[0])
-                        self._send_json(store.get_object_photos(parts[2], scoped=True), head_only=head_only)
+                        ph_resp = store.get_object_photos(parts[2], scoped=True)
+                        if tok:
+                            ph_resp = {
+                                **ph_resp,
+                                "photos": [
+                                    {
+                                        **ph,
+                                        "crop_url": _append_query_token(ph.get("crop_url"), tok),
+                                        "frame_url": _append_query_token(ph.get("frame_url"), tok),
+                                    }
+                                    for ph in (ph_resp.get("photos") or [])
+                                ],
+                            }
+                        self._send_json(ph_resp, head_only=head_only)
                     except KeyError as e:
                         self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
                     return
@@ -1244,6 +1589,10 @@ def create_viewer_server(
             if m_leg_ph:
                 try:
                     store = catalog.get_store()
+                    allowed, tok = self._can_access_scene(store.scene_id, parsed)
+                    if not allowed:
+                        self._send_json({"error": "无权访问该私有场景"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                        return
                     self._send_json(store.get_object_photos(m_leg_ph.group(1), scoped=False), head_only=head_only)
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
@@ -1254,6 +1603,10 @@ def create_viewer_server(
                 rest = path[len("/scene_assets/by_scene/"):]
                 if "/" in rest:
                     sid, subpath = rest.split("/", 1)
+                    allowed, _ = self._can_access_scene(sid, parsed)
+                    if not allowed:
+                        self._send_json({"error": "无权访问该私有场景资产"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                        return
                     try:
                         store = catalog.get_store(sid)
                         self._serve_scene_asset(store, subpath, head_only)
@@ -1266,6 +1619,10 @@ def create_viewer_server(
                 subpath = path[len("/scene_assets/"):]
                 try:
                     store = catalog.get_store()
+                    allowed, _ = self._can_access_scene(store.scene_id, parsed)
+                    if not allowed:
+                        self._send_json({"error": "无权访问该私有场景资产"}, status=HTTPStatus.FORBIDDEN, head_only=head_only)
+                        return
                     self._serve_scene_asset(store, subpath, head_only)
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND, head_only=head_only)
@@ -1307,9 +1664,11 @@ def create_viewer_server(
                 if job_manager is None:
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND)
                     return
+                jid = m_chunk.group(1)
                 if not self._check_upload_auth():
                     return
-                jid = m_chunk.group(1)
+                if not self._check_job_owner(jid, parsed):
+                    return
                 qs = parse_qs(parsed.query)
                 try:
                     offset = int((qs.get("offset") or ["0"])[0])
@@ -1324,6 +1683,8 @@ def create_viewer_server(
             try:
                 resolved = self._resolve_object_route(path)
                 if resolved is not None and not path.endswith(("/reset", "/search_price", "/revalue")):
+                    if not self._check_write_allowed():
+                        return
                     store, iid, scoped = resolved
                     patch = self._read_json_body()
                     updated, val_sum, revalued, engine = store.update_object(
@@ -1353,7 +1714,8 @@ def create_viewer_server(
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            path = unquote(urlparse(self.path).path)
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
             if path == "/api/jobs":
                 if job_manager is None:
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND)
@@ -1369,6 +1731,7 @@ def create_viewer_server(
                         scene_type=str(body.get("scene_type") or "indoor"),
                         mode=str(body.get("mode") or "quality"),
                         extra_prompts=body.get("extra_prompts"),
+                        client_ip=self._client_ip(),
                     )
                     self._send_json({"ok": True, "job": job}, status=HTTPStatus.CREATED)
                 except Exception as e:
@@ -1380,10 +1743,13 @@ def create_viewer_server(
                 if job_manager is None:
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND)
                     return
+                jid = m_fin.group(1)
                 if not self._check_upload_auth():
                     return
+                if not self._check_job_owner(jid, parsed):
+                    return
                 try:
-                    job = job_manager.finalize_upload(m_fin.group(1))
+                    job = job_manager.finalize_upload(jid)
                     self._send_json({"ok": True, "job": job})
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND)
@@ -1396,10 +1762,13 @@ def create_viewer_server(
                 if job_manager is None:
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND)
                     return
+                jid = m_retry.group(1)
                 if not self._check_upload_auth():
                     return
+                if not self._check_job_owner(jid, parsed):
+                    return
                 try:
-                    job = job_manager.retry_job(m_retry.group(1))
+                    job = job_manager.retry_job(jid)
                     self._send_json({"ok": True, "job": job})
                 except KeyError as e:
                     self._send_json({"error": str(e)}, status=HTTPStatus.NOT_FOUND)
@@ -1408,6 +1777,8 @@ def create_viewer_server(
                 return
 
             if path.endswith("/reset"):
+                if not self._check_write_allowed():
+                    return
                 try:
                     resolved = self._resolve_object_route(path)
                     if resolved is not None:
@@ -1423,6 +1794,8 @@ def create_viewer_server(
                     return
 
             if path.endswith("/search_price"):
+                if not self._check_write_allowed():
+                    return
                 try:
                     resolved = self._resolve_object_route(path)
                     if resolved is not None:
@@ -1440,6 +1813,8 @@ def create_viewer_server(
                     return
 
             if path.endswith("/revalue"):
+                if not self._check_write_allowed():
+                    return
                 try:
                     resolved = self._resolve_object_route(path)
                     if resolved is not None:
@@ -1470,16 +1845,20 @@ def create_viewer_server(
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_DELETE(self) -> None:
-            path = unquote(urlparse(self.path).path)
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
             m_job = re.match(r"^/api/jobs/([^/]+)$", path)
             if m_job:
                 if job_manager is None:
                     self._send_json({"error": "Upload service disabled"}, status=HTTPStatus.NOT_FOUND)
                     return
+                jid = m_job.group(1)
                 if not self._check_upload_auth():
                     return
+                if not self._check_job_owner(jid, parsed):
+                    return
                 try:
-                    res = job_manager.delete_job(m_job.group(1))
+                    res = job_manager.delete_job(jid)
                     catalog.refresh()
                     self._send_json({"ok": True, **res})
                 except KeyError as e:
@@ -1488,6 +1867,8 @@ def create_viewer_server(
             try:
                 resolved = self._resolve_object_route(path)
                 if resolved is not None and not path.endswith("/reset"):
+                    if not self._check_write_allowed():
+                        return
                     store, iid, _ = resolved
                     res = store.delete_object(iid)
                     self._send_json({"ok": True, **res})

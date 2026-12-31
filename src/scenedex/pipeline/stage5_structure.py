@@ -101,6 +101,40 @@ def _create_colored_box_mesh_world(
     return m
 
 
+def _create_desk_mesh_world(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z_floor: float,
+    z_top: float,
+    theta: float,
+    rgba_top: tuple[int, int, int, int],
+    rgba_leg: tuple[int, int, int, int] | None = None,
+) -> trimesh.Trimesh:
+    """Create a clean 3D architectural desk/table mesh (tabletop slab + 4 grounded legs)."""
+    slab_t = 0.045
+    z_slab_bot = max(z_floor + 0.10, z_top - slab_t)
+    parts = [_create_colored_box_mesh_world(x0, x1, y0, y1, z_slab_bot, z_top, theta, rgba_top)]
+    leg_c = rgba_leg or (
+        max(40, int(rgba_top[0] * 0.86)),
+        max(40, int(rgba_top[1] * 0.86)),
+        max(40, int(rgba_top[2] * 0.86)),
+        255,
+    )
+    leg_w = 0.045
+    inset = min(0.04, 0.15 * min(x1 - x0, y1 - y0))
+    xs = [x0 + inset, max(x0 + inset, x1 - inset - leg_w)]
+    ys = [y0 + inset, max(y0 + inset, y1 - inset - leg_w)]
+    for lx in xs:
+        for ly in ys:
+            parts.append(
+                _create_colored_box_mesh_world(lx, lx + leg_w, ly, ly + leg_w, z_floor, z_slab_bot, theta, leg_c)
+            )
+    merged = trimesh.util.concatenate(parts)
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # 5.1 Architectural Shell (Walls, Floor, Ceiling, Doors, Windows)
 # ---------------------------------------------------------------------------
@@ -188,40 +222,229 @@ def _snap_walls_orthogonal_manhattan(
                             r1[e1] = corner.copy()
                             r2[e2] = corner.copy()
 
+    def _build_observed_floor_polygon(
+        floor_xy: np.ndarray,
+        cam_xy: np.ndarray | None,
+        cell_m: float = 0.25,
+    ) -> Polygon:
+        """Build a clean orthogonal Manhattan floor polygon from real floor-band points + walked trajectory."""
+        from scipy import ndimage as _ndi
+
+        pts_parts = [floor_xy] if len(floor_xy) > 0 else []
+        traj_dense_list: list[np.ndarray] = []
+        if cam_xy is not None and len(cam_xy) > 0:
+            # Densify consecutive camera trajectory segments every 0.15m so no walkway gap exists
+            for k in range(len(cam_xy) - 1):
+                p0, p1 = cam_xy[k], cam_xy[k + 1]
+                d = float(np.linalg.norm(p1 - p0))
+                n_s = max(1, int(math.ceil(d / 0.15)))
+                ts = np.linspace(0.0, 1.0, n_s + 1)[:, None]
+                traj_dense_list.append(p0[None, :] * (1.0 - ts) + p1[None, :] * ts)
+            if not traj_dense_list:
+                traj_dense_list.append(cam_xy)
+            traj_dense = np.vstack(traj_dense_list)
+            pts_parts.append(traj_dense)
+        else:
+            traj_dense = np.empty((0, 2), dtype=np.float64)
+
+        all_xy = np.vstack(pts_parts) if pts_parts else pts_m[:, :2]
+        x_min, y_min = all_xy.min(axis=0) - 1.2
+        x_max, y_max = all_xy.max(axis=0) + 1.2
+        nx = max(4, int(math.ceil((x_max - x_min) / cell_m)) + 1)
+        ny = max(4, int(math.ceil((y_max - y_min) / cell_m)) + 1)
+
+        occ = np.zeros((nx, ny), dtype=bool)
+        if len(floor_xy) > 0:
+            fx = np.clip(np.floor((floor_xy[:, 0] - x_min) / cell_m).astype(int), 0, nx - 1)
+            fy = np.clip(np.floor((floor_xy[:, 1] - y_min) / cell_m).astype(int), 0, ny - 1)
+            cnt_grid = np.zeros((nx, ny), dtype=np.int32)
+            np.add.at(cnt_grid, (fx, fy), 1)
+            occ |= cnt_grid >= 3
+
+        # Always guarantee walkable floor directly under the camera trajectory (~0.75m half-width)
+        if len(traj_dense) > 0:
+            tx = np.clip(np.floor((traj_dense[:, 0] - x_min) / cell_m).astype(int), 0, nx - 1)
+            ty = np.clip(np.floor((traj_dense[:, 1] - y_min) / cell_m).astype(int), 0, ny - 1)
+            traj_mask = np.zeros((nx, ny), dtype=bool)
+            traj_mask[tx, ty] = True
+            rad = max(1, int(round(0.75 / cell_m)))
+            struct_r = np.ones((2 * rad + 1, 2 * rad + 1), dtype=bool)
+            occ |= _ndi.binary_dilation(traj_mask, structure=struct_r)
+
+        # Morphological closing fills furniture shadows (desks/chairs/beds resting on the floor)
+        occ = _ndi.binary_closing(occ, structure=np.ones((5, 5), dtype=bool))
+        occ = _ndi.binary_fill_holes(occ)
+
+        # Keep largest connected component (or components touched by camera trajectory)
+        lbl, n_cc = _ndi.label(occ)
+        if n_cc > 1:
+            if len(traj_dense) > 0:
+                tx = np.clip(np.floor((traj_dense[:, 0] - x_min) / cell_m).astype(int), 0, nx - 1)
+                ty = np.clip(np.floor((traj_dense[:, 1] - y_min) / cell_m).astype(int), 0, ny - 1)
+                cam_ccs = {int(c) for c in lbl[tx, ty] if c > 0}
+                if cam_ccs:
+                    occ = np.isin(lbl, list(cam_ccs))
+                else:
+                    sizes = np.bincount(lbl.ravel())
+                    sizes[0] = 0
+                    occ = lbl == int(np.argmax(sizes))
+            else:
+                sizes = np.bincount(lbl.ravel())
+                sizes[0] = 0
+                occ = lbl == int(np.argmax(sizes))
+            occ = _ndi.binary_fill_holes(occ)
+
+        # Build crisp union of occupied grid squares -> single clean exterior Manhattan polygon
+        ixs, iys = np.nonzero(occ)
+        if len(ixs) == 0:
+            x0, y0 = np.percentile(pts_m[:, :2], 1.5, axis=0)
+            x1, y1 = np.percentile(pts_m[:, :2], 98.5, axis=0)
+            return shapely_box(float(x0), float(y0), float(x1), float(y1))
+
+        # Merge contiguous horizontal runs per row for fast, clean union
+        boxes: list[Polygon] = []
+        for ix in np.unique(ixs):
+            ys = np.sort(iys[ixs == ix])
+            run_s = int(ys[0])
+            run_e = run_s
+            for yv in ys[1:]:
+                yv_i = int(yv)
+                if yv_i == run_e + 1:
+                    run_e = yv_i
+                else:
+                    boxes.append(
+                        shapely_box(
+                            x_min + ix * cell_m,
+                            y_min + run_s * cell_m,
+                            x_min + (ix + 1) * cell_m,
+                            y_min + (run_e + 1) * cell_m,
+                        )
+                    )
+                    run_s = run_e = yv_i
+            boxes.append(
+                shapely_box(
+                    x_min + ix * cell_m,
+                    y_min + run_s * cell_m,
+                    x_min + (ix + 1) * cell_m,
+                    y_min + (run_e + 1) * cell_m,
+                )
+            )
+
+        merged = unary_union(boxes)
+        if merged.geom_type == "MultiPolygon":
+            merged = max(merged.geoms, key=lambda g: g.area)
+        # Drop tiny holes and simplify small stair-step notches cleanly
+        ext_poly = Polygon(merged.exterior).simplify(cell_m * 0.85, preserve_topology=True)
+        if not ext_poly.is_valid or ext_poly.area < 1.0:
+            ext_poly = Polygon(merged.exterior).buffer(0)
+            if ext_poly.geom_type == "MultiPolygon":
+                ext_poly = max(ext_poly.geoms, key=lambda g: g.area)
+        return ext_poly
+
+    from shapely.geometry import Point as ShpPoint
+
+    floor_band_xy = pts_m[np.abs(z_vals - z_floor) <= 0.12, :2]
+    floor_sample_xy = floor_band_xy[:: max(1, len(floor_band_xy) // 400)] if len(floor_band_xy) > 0 else pts_m[::20, :2]
+    cam_sample_xy = cam_xy_m if (cam_xy_m is not None and len(cam_xy_m) >= 4) else None
+
+    def _coverage_ratio(poly: Polygon | None, pts_2d: np.ndarray | None, buf: float = 0.35) -> float:
+        if poly is None or pts_2d is None or len(pts_2d) == 0:
+            return 0.0
+        pb = poly.buffer(buf)
+        return float(sum(1 for p in pts_2d if pb.contains(ShpPoint(float(p[0]), float(p[1]))))) / float(len(pts_2d))
+
+    def _select_visited_polygon(polys_in: list[Polygon]) -> Polygon | None:
+        sample_pts = cam_sample_xy if cam_sample_xy is not None else floor_sample_xy
+        visited: list[tuple[int, float, Polygon]] = []
+        min_hits = max(2, int(round(0.06 * len(sample_pts)))) if len(sample_pts) > 0 else 1
+        for poly in polys_in:
+            if poly.area < 2.0:
+                continue
+            inside = sum(1 for p in sample_pts if poly.buffer(0.20).contains(ShpPoint(float(p[0]), float(p[1]))))
+            if inside >= min_hits:
+                visited.append((inside, float(poly.area), poly))
+        if not visited:
+            return None
+        if len(visited) == 1:
+            return visited[0][2]
+        # Union all genuinely visited room polygons (handles multi-room / corridor + alcove layouts)
+        unioned = unary_union([v[2] for v in visited])
+        if unioned.geom_type == "Polygon":
+            return Polygon(unioned.exterior)
+        if unioned.geom_type == "MultiPolygon":
+            # Keep largest visited connected region
+            return Polygon(max(unioned.geoms, key=lambda g: g.area).exterior)
+        return max(visited, key=lambda v: v[0] * 100.0 + v[1])[2]
+
     _snap_hv_corners(seg_records, tol=0.025)
     lines = [LineString([tuple(r["a"]), tuple(r["b"])]) for r in seg_records]
-
-    # Identify the primary visited interior polygon using camera positions (or point density).
-    # If strict 2.5cm snapping didn't close a loop, progressively relax corner snapping up to 0.30m.
     polys = list(polygonize(unary_union(lines)))
-    if not any(p.area >= 2.0 for p in polys):
-        for relax_tol in (0.12, 0.25, 0.35):
+    interior_poly: Polygon | None = _select_visited_polygon(polys)
+
+    # Check if strict 2.5cm polygonization already covers the walked room & floor cleanly
+    cam_cov = _coverage_ratio(interior_poly, cam_sample_xy, buf=0.40) if cam_sample_xy is not None else 1.0
+    flr_cov = _coverage_ratio(interior_poly, floor_sample_xy, buf=0.35)
+    if interior_poly is None or cam_cov < 0.78 or flr_cov < 0.65:
+        for relax_tol in (0.12, 0.25, 0.40):
             _snap_hv_corners(seg_records, tol=relax_tol)
             lines = [LineString([tuple(r["a"]), tuple(r["b"])]) for r in seg_records]
             polys = list(polygonize(unary_union(lines)))
-            if any(p.area >= 2.0 for p in polys):
+            cand = _select_visited_polygon(polys)
+            c_cam = _coverage_ratio(cand, cam_sample_xy, buf=0.40) if cam_sample_xy is not None else 1.0
+            c_flr = _coverage_ratio(cand, floor_sample_xy, buf=0.35)
+            if cand is not None and (c_cam * 0.6 + c_flr * 0.4) > (cam_cov * 0.6 + flr_cov * 0.4) + 0.05:
+                interior_poly = cand
+                cam_cov, flr_cov = c_cam, c_flr
+            if interior_poly is not None and cam_cov >= 0.78 and flr_cov >= 0.65:
                 break
-    interior_poly: Polygon | None = None
-    if polys:
-        best_score = -1.0
-        sample_pts = cam_xy_m if (cam_xy_m is not None and len(cam_xy_m) > 5) else pts_m[::20, :2]
-        from shapely.geometry import Point as ShpPoint
 
-        for poly in polys:
-            if poly.area < 2.0:
-                continue
-            inside = sum(1 for p in sample_pts if poly.contains(ShpPoint(float(p[0]), float(p[1]))))
-            score = inside * 100.0 + poly.area
-            if score > best_score:
-                best_score = score
-                interior_poly = poly
+    # Open-plan / partial-wall / corridor augmentation: if SpatialLM failed to close a wall loop covering
+    # the real walked floor (e.g., open office with doorways or partial scan), build the observed floor
+    # directly from floor-band RGB-D points + walkable trajectory and union with any touching SpatialLM rooms!
+    used_observed_floor = False
+    if interior_poly is None or cam_cov < 0.78 or flr_cov < 0.62:
+        used_observed_floor = True
+        obs_poly = _build_observed_floor_polygon(floor_band_xy, cam_xy_m, cell_m=0.25)
+        merge_parts = [obs_poly]
+        if interior_poly is not None and interior_poly.buffer(0.35).intersects(obs_poly):
+            merge_parts.append(interior_poly)
+        # Also include any adjacent SpatialLM room polygon that touches the walked floor (e.g., side booth/alcove)
+        for p in polys:
+            if p.area >= 2.0 and p.buffer(0.35).intersects(obs_poly):
+                flr_in_p = sum(1 for pt in floor_sample_xy if p.buffer(0.15).contains(ShpPoint(float(pt[0]), float(pt[1]))))
+                if flr_in_p >= 6:
+                    merge_parts.append(p)
+        merged_floor = unary_union(merge_parts)
+        if merged_floor.geom_type == "MultiPolygon":
+            merged_floor = max(merged_floor.geoms, key=lambda g: g.area)
+        interior_poly = Polygon(merged_floor.exterior).simplify(0.18, preserve_topology=True)
+        if not interior_poly.is_valid:
+            interior_poly = Polygon(merged_floor.exterior).buffer(0)
+            if interior_poly.geom_type == "MultiPolygon":
+                interior_poly = max(interior_poly.geoms, key=lambda g: g.area)
 
-    # Keep ONLY walls lying directly on the interior room boundary (drop exterior balcony walls)
+    # Keep walls lying on the interior boundary (closed-room mode) OR all LiDAR-verified walls
+    # near/inside the walked floor (open-plan / corridor mode).
     kept_segs: list[dict[str, Any]] = []
-    if interior_poly is not None:
+    if used_observed_floor:
+        # Deduplicate overlapping SpatialLM wall segments and keep those within 0.9m of the unified floor
+        floor_env = interior_poly.buffer(0.90)
+        for rec in seg_records:
+            mid = 0.5 * (rec["a"] + rec["b"])
+            if not floor_env.contains(ShpPoint(float(mid[0]), float(mid[1]))):
+                continue
+            dup = False
+            for prev in kept_segs:
+                if prev["orient"] != rec["orient"]:
+                    continue
+                pmid = 0.5 * (prev["a"] + prev["b"])
+                if float(np.linalg.norm(mid - pmid)) < 0.25 and abs(prev["len"] - rec["len"]) < 0.35:
+                    dup = True
+                    break
+            if not dup:
+                kept_segs.append(rec)
+    elif interior_poly is not None:
         boundary = interior_poly.exterior
-        from shapely.geometry import Point as ShpPoint
-
         for rec in seg_records:
             mid = 0.5 * (rec["a"] + rec["b"])
             if boundary.distance(ShpPoint(float(mid[0]), float(mid[1]))) < 0.05:
@@ -253,21 +476,26 @@ def _snap_walls_orthogonal_manhattan(
         rec["coverage"] = cov
         rec["shift_n"] = n * med_d
 
+    # In open-plan mode, drop phantom SpatialLM walls with negligible real LiDAR/RGB-D support
+    if used_observed_floor:
+        supported = [r for r in kept_segs if r["support_pts"] >= 80 and r["coverage"] >= 0.20]
+        if supported:
+            kept_segs = supported
+
     # Apply subtle plane shifts and re-snap shared H-V corners cleanly on the filtered interior walls
     for rec in kept_segs:
         rec["a"] = rec["a"] + rec["shift_n"]
         rec["b"] = rec["b"] + rec["shift_n"]
     _snap_hv_corners(kept_segs, tol=0.12)
 
-    # Rebuild refined interior polygon from snapped walls
-    snapped_lines = [LineString([tuple(r["a"]), tuple(r["b"])]) for r in kept_segs]
-    snapped_polys = list(polygonize(unary_union(snapped_lines)))
-    if snapped_polys:
-        interior_poly = max(snapped_polys, key=lambda p: p.area)
-    elif interior_poly is None:
-        x0, y0 = np.percentile(pts_m[:, :2], 1.5, axis=0)
-        x1, y1 = np.percentile(pts_m[:, :2], 98.5, axis=0)
-        interior_poly = shapely_box(float(x0), float(y0), float(x1), float(y1))
+    # Rebuild refined interior polygon from snapped walls ONLY in closed-room mode (preserve observed floor otherwise!)
+    if not used_observed_floor:
+        snapped_lines = [LineString([tuple(r["a"]), tuple(r["b"])]) for r in kept_segs]
+        snapped_polys = list(polygonize(unary_union(snapped_lines)))
+        if snapped_polys:
+            snapped_best = _select_visited_polygon(snapped_polys) or max(snapped_polys, key=lambda p: p.area)
+            if snapped_best.area >= 0.85 * interior_poly.area:
+                interior_poly = snapped_best
 
     # Fallback: if SpatialLM failed to produce a closed wall loop (< 4 walls), build clean Manhattan boundary walls
     if len(kept_segs) < 4:
@@ -649,6 +877,715 @@ def _boxes_overlap_3d(a: OBB3D, b: OBB3D) -> float:
     return v_int / max(1e-6, min(va, vb))
 
 
+_TABLETOP_SUPPORT_SEEKER_CATS: frozenset[str] = frozenset(
+    {
+        "monitor",
+        "computer monitor",
+        "tv",
+        "television",
+        "laptop",
+        "keyboard",
+        "book",
+        "cup",
+        "mug",
+        "bottle",
+        "bowl",
+        "plate",
+        "tray",
+        "lamp",
+        "desk lamp",
+        "table lamp",
+        "mouse",
+        "phone",
+        "telephone",
+        "printer",
+        "speaker",
+        "tissue box",
+        "power strip",
+        "router",
+        "network switch",
+        "box",
+        "food box",
+        "storage box",
+        "coffee maker",
+        "toaster",
+        "kettle",
+        "microwave",
+        "potted plant",
+        "vase",
+    }
+)
+
+_STRONG_DESK_ANCHOR_CATS: frozenset[str] = frozenset(
+    {
+        "monitor",
+        "computer monitor",
+        "laptop",
+        "keyboard",
+        "printer",
+        "desk lamp",
+    }
+)
+
+_EXISTING_SUPPORT_HOST_CATS: frozenset[str] = frozenset(
+    {
+        "desk",
+        "table",
+        "dining table",
+        "coffee table",
+        "side table",
+        "countertop",
+        "cabinet",
+        "shelf",
+        "bookshelf",
+        "dresser",
+        "nightstand",
+        "wardrobe",
+        "tv stand",
+        "console",
+        "bed",
+        "sofa",
+        "washer",
+        "washing machine",
+        "dishwasher",
+        "stove",
+        "oven",
+        "refrigerator",
+    }
+)
+
+
+def _clamp_box_xy_to_interior_poly(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    interior_poly: Polygon | None,
+    margin_m: float = 0.02,
+) -> tuple[float, float, float, float]:
+    if interior_poly is None or interior_poly.is_empty:
+        return x0, x1, y0, y1
+    px0, py0, px1, py1 = interior_poly.bounds
+    nx0 = max(x0, px0 + margin_m)
+    nx1 = min(x1, px1 - margin_m)
+    ny0 = max(y0, py0 + margin_m)
+    ny1 = min(y1, py1 - margin_m)
+    if nx1 - nx0 < 0.20:
+        nx0, nx1 = x0, x1
+    if ny1 - ny0 < 0.20:
+        ny0, ny1 = y0, y1
+    return nx0, nx1, ny0, ny1
+
+
+def _decompose_tabletop_grid_rects(
+    comp_grid: np.ndarray,
+    rx0: float,
+    ry0: float,
+    cell_m: float,
+    z_floor: float,
+    z_plane: float,
+    *,
+    max_rects: int = 5,
+    min_fill: float = 0.80,
+    min_cells: int = 20,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Decompose an arbitrary 2D tabletop occupancy grid (rect, L, T, or U island) into clean rectangles."""
+    from scipy import ndimage as _ndi
+
+    rem = comp_grid.astype(bool).copy()
+    rects: list[tuple[float, float, float, float, float, float]] = []
+
+    def _find_best_rect(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+        xs, ys = np.nonzero(mask)
+        if len(xs) < min_cells:
+            return None
+        bx0, bx1 = int(xs.min()), int(xs.max())
+        by0, by1 = int(ys.min()), int(ys.max())
+        bb_area = (bx1 - bx0 + 1) * (by1 - by0 + 1)
+        if float(len(xs)) / float(max(bb_area, 1)) >= 0.80:
+            return (bx0, bx1, by0, by1)
+
+        best_score = -1.0
+        best_rect: tuple[int, int, int, int] | None = None
+        min_side_c = max(4, int(round(0.40 / cell_m)))
+
+        # Candidate bands along Y (scan contiguous X-runs) and along X (scan contiguous Y-runs)
+        for transpose in (False, True):
+            m = mask.T if transpose else mask
+            h, w = m.shape
+            px = np.zeros((h, w + 1), dtype=np.int32)
+            px[:, 1:] = np.cumsum(m.astype(np.int32), axis=1)
+            c_idx = np.nonzero(m.any(axis=0))[0]
+            if len(c_idx) < min_side_c:
+                continue
+            step = 1 if len(c_idx) <= 28 else 2
+            cands = list(c_idx[::step])
+            if c_idx[-1] not in cands:
+                cands.append(int(c_idx[-1]))
+            for i0, c0 in enumerate(cands):
+                for c1 in cands[i0:]:
+                    cw = c1 - c0 + 1
+                    if cw < min_side_c:
+                        continue
+                    row_sums = px[:, c1 + 1] - px[:, c0]
+                    # Every row in the desk strip must be solidly occupied (>= 80% across width)
+                    good_row = row_sums >= int(math.ceil(0.80 * cw))
+                    r_start = -1
+                    for r in range(h + 1):
+                        if r < h and good_row[r]:
+                            if r_start < 0:
+                                r_start = r
+                        elif r_start >= 0:
+                            rh = r - r_start
+                            if rh >= min_side_c:
+                                filled = int(row_sums[r_start:r].sum())
+                                area = rh * cw
+                                fill = filled / float(area)
+                                # Require BOTH high overall fill AND solid boundary/interior columns
+                                # so T-shaped / L-shaped tabletops never inflate over empty floor!
+                                if fill >= min_fill:
+                                    col_sums = m[r_start:r, c0 : c1 + 1].sum(axis=0)
+                                    col_fracs = col_sums / float(rh)
+                                    edge_ok = (col_fracs[0] >= 0.65) and (col_fracs[-1] >= 0.65)
+                                    if edge_ok and float(np.mean(col_fracs >= 0.75)) >= 0.92:
+                                        score = float(filled) * (fill ** 2)
+                                        if score > best_score:
+                                            best_score = score
+                                            if transpose:
+                                                best_rect = (c0, c1, r_start, r - 1)
+                                            else:
+                                                best_rect = (r_start, r - 1, c0, c1)
+                            r_start = -1
+        if best_rect is None:
+            return (bx0, bx1, by0, by1)
+        return best_rect
+
+    for _ in range(max_rects):
+        if int(rem.sum()) < min_cells:
+            break
+        lbl, n_cc = _ndi.label(rem)
+        if n_cc == 0:
+            break
+        sizes = np.bincount(lbl.ravel())
+        sizes[0] = 0
+        best_cc = int(np.argmax(sizes))
+        if int(sizes[best_cc]) < min_cells:
+            break
+        cc_mask = lbl == best_cc
+        rect = _find_best_rect(cc_mask)
+        if rect is None:
+            break
+        ax0, ax1, ay0, ay1 = rect
+        rects.append(
+            (
+                rx0 + ax0 * cell_m,
+                rx0 + (ax1 + 1) * cell_m,
+                ry0 + ay0 * cell_m,
+                ry0 + (ay1 + 1) * cell_m,
+                z_floor,
+                z_plane,
+            )
+        )
+        rem[ax0 : ax1 + 1, ay0 : ay1 + 1] = False
+
+    return rects
+
+
+def recover_missing_support_tables_3d(
+    existing_objects: list[ObjectInstance],
+    pts_m: np.ndarray,
+    cols_u8: np.ndarray | None,
+    walls: list[VerifiedWall],
+    interior_poly: Polygon,
+    z_floor: float,
+    theta: float,
+    assets_dir: Path,
+    *,
+    spatiallm_bboxes: list[dict[str, Any]] | None = None,
+) -> tuple[list[ObjectInstance], list[tuple[str, tuple[float, float, float, float, float, float], tuple[int, int, int, int]]]]:
+    """Cross-frame 3D physics-driven support-table recovery for floating tabletop object clusters.
+
+    Solves large/occluded tables that never fit completely inside a single camera frame:
+      1. Finds verified tabletop objects (monitors, laptops, keyboards, books, etc.) floating at
+         realistic table height (`z_floor + 0.38..1.05 m`) with no existing support surface beneath them.
+      2. Groups floating objects by compatible tabletop elevation and extracts the actual horizontal
+         supporting surface directly from the cross-frame fused 3D room point cloud `pts_m` (filtering
+         out vertical walls via an above-surface air check).
+      3. Optionally refines/corroborates boundaries with SpatialLM 3D table boxes (`spatiallm_obj.json`),
+         decomposes L/T-shaped workstation islands cleanly into rectangular tables, and synthesizes
+         grounded 4-legged architectural desk/table meshes with measured tabletop RGB color.
+    """
+    from scipy import ndimage as _ndi
+    from shapely.geometry import Point as ShpPoint
+
+    if len(pts_m) < 200 or not existing_objects:
+        return [], []
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Compute Manhattan AABBs of all existing objects and separate existing supports vs floating seekers
+    obj_boxes_m: list[tuple[ObjectInstance, tuple[float, float, float, float, float, float], str]] = []
+    support_boxes: list[tuple[float, float, float, float, float, float]] = []
+    blocking_boxes: list[tuple[float, float, float, float, float, float]] = []
+    seating_boxes: list[tuple[float, float, float, float, float, float]] = []
+
+    for obj in existing_objects:
+        cm = world_to_manhattan(obj.obb.corners(), theta)
+        bx = (
+            float(cm[:, 0].min()),
+            float(cm[:, 0].max()),
+            float(cm[:, 1].min()),
+            float(cm[:, 1].max()),
+            float(cm[:, 2].min()),
+            float(cm[:, 2].max()),
+        )
+        cat_l = (obj.profile.category or "").strip().lower()
+        obj_boxes_m.append((obj, bx, cat_l))
+        is_support = (cat_l in _EXISTING_SUPPORT_HOST_CATS) or any(
+            k in cat_l for k in ("desk", "table", "cabinet", "countertop", "shelf", "wardrobe", "dresser")
+        )
+        if is_support:
+            support_boxes.append(bx)
+            if bx[4] <= z_floor + 0.40:
+                blocking_boxes.append(bx)
+        elif cat_l in {"chair", "office chair", "stool", "bench"} or "chair" in cat_l:
+            seating_boxes.append(bx)
+
+    # Collect floating tabletop items without any existing surface directly beneath them
+    floating: list[dict[str, Any]] = []
+    for obj, bx, cat_l in obj_boxes_m:
+        is_seeker = (cat_l in _TABLETOP_SUPPORT_SEEKER_CATS) or any(
+            k in cat_l for k in ("monitor", "laptop", "keyboard", "book", "desk lamp", "table lamp", "printer")
+        )
+        if not is_seeker or (cat_l in _EXISTING_SUPPORT_HOST_CATS):
+            continue
+        x0, x1, y0, y1, z0, z1 = bx
+        if not (z_floor + 0.38 <= z0 <= z_floor + 1.05):
+            continue
+        # Guard against wall-mounted flat TVs/speakers mounted high and flush against a wall
+        dx_i, dy_i = x1 - x0, y1 - y0
+        if cat_l in {"tv", "television", "speaker"} and min(dx_i, dy_i) <= 0.16 and z0 > z_floor + 0.88:
+            near_wall = False
+            for w in walls:
+                w_is_h = abs(w.b_m[0] - w.a_m[0]) >= abs(w.b_m[1] - w.a_m[1])
+                if w_is_h and abs(0.5 * (y0 + y1) - w.a_m[1]) <= 0.18:
+                    near_wall = True
+                    break
+                if (not w_is_h) and abs(0.5 * (x0 + x1) - w.a_m[0]) <= 0.18:
+                    near_wall = True
+                    break
+            if near_wall:
+                continue
+
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        supported = False
+        for sx0, sx1, sy0, sy1, _sz0, sz1 in support_boxes:
+            if (sx0 - 0.12 <= cx <= sx1 + 0.12) and (sy0 - 0.12 <= cy <= sy1 + 0.12):
+                if (z0 - 0.18) <= sz1 <= (z0 + 0.14):
+                    supported = True
+                    break
+        if not supported:
+            floating.append(
+                {
+                    "obj": obj,
+                    "iid": obj.instance_id,
+                    "cat": cat_l,
+                    "box": bx,
+                    "cx": cx,
+                    "cy": cy,
+                    "z_bot": z0,
+                    "is_strong_anchor": (cat_l in _STRONG_DESK_ANCHOR_CATS)
+                    or any(k in cat_l for k in ("monitor", "laptop", "keyboard", "printer")),
+                }
+            )
+
+    if not floating:
+        return [], []
+
+    # Parse optional SpatialLM 3D table/desk priors into Manhattan XY boxes
+    sp_table_boxes: list[tuple[float, float, float, float, float, float]] = []
+    for sb in spatiallm_bboxes or []:
+        cname = str(sb.get("class_name") or "").strip().lower()
+        if not any(k in cname for k in ("desk", "table")):
+            continue
+        pos = sb.get("position")
+        sc = sb.get("scale")
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 3 and isinstance(sc, (list, tuple)) and len(sc) == 3):
+            continue
+        ang = float(sb.get("angle_z", 0.0))
+        sx, sy, sz = [max(0.10, float(v)) for v in sc]
+        corners_local = np.array(
+            [[ix * 0.5 * sx, iy * 0.5 * sy, iz * 0.5 * sz] for ix in (-1, 1) for iy in (-1, 1) for iz in (-1, 1)],
+            dtype=np.float64,
+        )
+        c_a, s_a = math.cos(ang), math.sin(ang)
+        R_sb = np.array([[c_a, -s_a, 0.0], [s_a, c_a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        corners_w = corners_local @ R_sb.T + np.asarray(pos, dtype=np.float64)[None, :]
+        cm_sb = world_to_manhattan(corners_w, theta)
+        sbx = (
+            float(cm_sb[:, 0].min()),
+            float(cm_sb[:, 0].max()),
+            float(cm_sb[:, 1].min()),
+            float(cm_sb[:, 1].max()),
+            float(cm_sb[:, 2].min()),
+            float(cm_sb[:, 2].max()),
+        )
+        if max(sbx[1] - sbx[0], sbx[3] - sbx[2]) >= 0.45 and (z_floor + 0.35 <= sbx[5] <= z_floor + 1.15):
+            sp_table_boxes.append(sbx)
+
+    # 2. Cluster floating items into compatible height + XY proximity groups
+    n_fl = len(floating)
+    visited = [False] * n_fl
+    groups: list[list[dict[str, Any]]] = []
+    for i in range(n_fl):
+        if visited[i]:
+            continue
+        q = [i]
+        visited[i] = True
+        grp = []
+        while q:
+            u = q.pop()
+            grp.append(floating[u])
+            bu = floating[u]["box"]
+            for v in range(n_fl):
+                if visited[v]:
+                    continue
+                bv = floating[v]["box"]
+                if abs(floating[u]["z_bot"] - floating[v]["z_bot"]) > 0.14:
+                    continue
+                gap_x = max(0.0, bu[0] - bv[1], bv[0] - bu[1])
+                gap_y = max(0.0, bu[2] - bv[3], bv[2] - bu[3])
+                if math.hypot(gap_x, gap_y) <= 1.15:
+                    visited[v] = True
+                    q.append(v)
+        groups.append(grp)
+
+    recovered: list[ObjectInstance] = []
+    meta_boxes: list[tuple[str, tuple[float, float, float, float, float, float], tuple[int, int, int, int]]] = []
+    desk_counter = 0
+
+    for grp in groups:
+        has_strong = any(it["is_strong_anchor"] for it in grp)
+        if len(grp) < 2 and not has_strong:
+            continue
+
+        z_med = float(np.median([it["z_bot"] for it in grp]))
+        gx0 = min(it["box"][0] for it in grp)
+        gx1 = max(it["box"][1] for it in grp)
+        gy0 = min(it["box"][2] for it in grp)
+        gy1 = max(it["box"][3] for it in grp)
+
+        # Refine exact tabletop plane height z_plane from the fused 3D room cloud below the floating objects
+        band_m = (
+            (pts_m[:, 0] >= gx0 - 0.55)
+            & (pts_m[:, 0] <= gx1 + 0.55)
+            & (pts_m[:, 1] >= gy0 - 0.55)
+            & (pts_m[:, 1] <= gy1 + 0.55)
+            & (pts_m[:, 2] >= max(z_floor + 0.35, z_med - 0.14))
+            & (pts_m[:, 2] <= min(z_floor + 1.05, z_med + 0.06))
+        )
+        band_pts = pts_m[band_m]
+        if len(band_pts) < 120:
+            continue
+        z_lo_b, z_hi_b = float(band_pts[:, 2].min()), float(band_pts[:, 2].max())
+        n_zbins = max(8, int(round((z_hi_b - z_lo_b) / 0.015)))
+        zh, ze = np.histogram(band_pts[:, 2], bins=n_zbins, range=(z_lo_b, z_hi_b))
+        z_peak_i = int(np.argmax(zh))
+        z_plane = float(0.5 * (ze[z_peak_i] + ze[z_peak_i + 1]))
+        z_plane = float(np.clip(z_plane, z_floor + 0.40, z_floor + 1.00))
+
+        # Build fine 2D Manhattan grid over the local ROI around the floating group
+        cell_m = 0.08
+        rx0, rx1 = gx0 - 1.40, gx1 + 1.40
+        ry0, ry1 = gy0 - 1.40, gy1 + 1.40
+        if not interior_poly.is_empty:
+            px0, py0, px1, py1 = interior_poly.bounds
+            rx0, rx1 = max(rx0, px0 - 0.10), min(rx1, px1 + 0.10)
+            ry0, ry1 = max(ry0, py0 - 0.10), min(ry1, py1 + 0.10)
+        if rx1 - rx0 < 0.30 or ry1 - ry0 < 0.30:
+            continue
+
+        nx = max(4, int(math.ceil((rx1 - rx0) / cell_m)))
+        ny = max(4, int(math.ceil((ry1 - ry0) / cell_m)))
+        roi_xy = (
+            (pts_m[:, 0] >= rx0)
+            & (pts_m[:, 0] < rx0 + nx * cell_m)
+            & (pts_m[:, 1] >= ry0)
+            & (pts_m[:, 1] < ry0 + ny * cell_m)
+        )
+        slab_idx = np.nonzero(roi_xy & (np.abs(pts_m[:, 2] - z_plane) <= 0.045))[0]
+        if len(slab_idx) < 120:
+            continue
+        above_idx = np.nonzero(roi_xy & (pts_m[:, 2] >= z_plane + 0.12) & (pts_m[:, 2] <= z_plane + 0.70))[0]
+
+        slab_pts = pts_m[slab_idx]
+        ix_s = np.clip(((slab_pts[:, 0] - rx0) / cell_m).astype(int), 0, nx - 1)
+        iy_s = np.clip(((slab_pts[:, 1] - ry0) / cell_m).astype(int), 0, ny - 1)
+        cnt_slab = np.zeros((nx, ny), dtype=np.int32)
+        np.add.at(cnt_slab, (ix_s, iy_s), 1)
+
+        cnt_above = np.zeros((nx, ny), dtype=np.int32)
+        if len(above_idx) > 0:
+            ab_pts = pts_m[above_idx]
+            ix_a = np.clip(((ab_pts[:, 0] - rx0) / cell_m).astype(int), 0, nx - 1)
+            iy_a = np.clip(((ab_pts[:, 1] - ry0) / cell_m).astype(int), 0, ny - 1)
+            np.add.at(cnt_above, (ix_a, iy_a), 1)
+
+        # Mark cells directly under floating tabletop items so monitor bases/laptops aren't treated as walls
+        seed_mask = np.zeros((nx, ny), dtype=bool)
+        for it in grp:
+            bx = it["box"]
+            sx0_i = max(0, int(math.floor((bx[0] - rx0) / cell_m)))
+            sx1_i = min(nx - 1, int(math.floor((bx[1] - rx0) / cell_m)))
+            sy0_i = max(0, int(math.floor((bx[2] - ry0) / cell_m)))
+            sy1_i = min(ny - 1, int(math.floor((bx[3] - ry0) / cell_m)))
+            seed_mask[sx0_i : sx1_i + 1, sy0_i : sy1_i + 1] = True
+
+        # Tabletop cells: horizontal surface points with open air above (excludes vertical walls & tall cabinets)
+        occ = (cnt_slab >= 2) & ((cnt_above <= np.maximum(6, (2.2 * cnt_slab).astype(np.int32))) | seed_mask)
+
+        # Exclude cells already occupied by existing desks/tables/cabinets (inset slightly to keep clean separation)
+        for bbx in blocking_boxes:
+            if bbx[5] < z_plane - 0.15:
+                continue
+            bx0_i = max(0, int(math.ceil((bbx[0] + 0.04 - rx0) / cell_m)))
+            bx1_i = min(nx, int(math.floor((bbx[1] - 0.04 - rx0) / cell_m)))
+            by0_i = max(0, int(math.ceil((bbx[2] + 0.04 - ry0) / cell_m)))
+            by1_i = min(ny, int(math.floor((bbx[3] - 0.04 - ry0) / cell_m)))
+            if bx1_i > bx0_i and by1_i > by0_i:
+                occ[bx0_i:bx1_i, by0_i:by1_i] = False
+
+        # Exclude chair backrest cells at tabletop height (unless directly under a floating tabletop seed)
+        for sbx in seating_boxes:
+            if sbx[5] < z_plane - 0.12:
+                continue
+            bx0_i = max(0, int(math.ceil((sbx[0] + 0.04 - rx0) / cell_m)))
+            bx1_i = min(nx, int(math.floor((sbx[1] - 0.04 - rx0) / cell_m)))
+            by0_i = max(0, int(math.ceil((sbx[2] + 0.04 - ry0) / cell_m)))
+            by1_i = min(ny, int(math.floor((sbx[3] - 0.04 - ry0) / cell_m)))
+            if bx1_i > bx0_i and by1_i > by0_i:
+                occ[bx0_i:bx1_i, by0_i:by1_i] &= seed_mask[bx0_i:bx1_i, by0_i:by1_i]
+
+        # Exclude cells outside the room interior polygon
+        if not interior_poly.is_empty:
+            poly_buf = interior_poly.buffer(0.02)
+            ox_idx, oy_idx = np.nonzero(occ)
+            for xi, yi in zip(ox_idx.tolist(), oy_idx.tolist()):
+                if not poly_buf.contains(ShpPoint(rx0 + (xi + 0.5) * cell_m, ry0 + (yi + 0.5) * cell_m)):
+                    occ[xi, yi] = False
+
+        # Bridge monitor/book shadows directly beneath floating seeds when adjacent to real tabletop cells
+        near_occ = _ndi.binary_dilation(occ, structure=np.ones((3, 3), dtype=bool))
+        occ |= seed_mask & near_occ
+        occ = _ndi.binary_closing(occ, structure=np.ones((3, 3), dtype=bool))
+        occ = _ndi.binary_fill_holes(occ)
+
+        lbl, n_cc = _ndi.label(occ)
+        if n_cc == 0:
+            continue
+        touched_ccs = {int(c) for c in lbl[seed_mask] if c > 0}
+        if not touched_ccs:
+            # Check 1-cell dilated neighborhood of seeds
+            seed_dil = _ndi.binary_dilation(seed_mask, structure=np.ones((3, 3), dtype=bool))
+            touched_ccs = {int(c) for c in lbl[seed_dil] if c > 0}
+        if not touched_ccs:
+            continue
+
+        comp_grid = np.isin(lbl, list(touched_ccs))
+        in_comp = comp_grid[ix_s, iy_s]
+        comp_pts = slab_pts[in_comp]
+        if len(comp_pts) < 120:
+            continue
+        comp_cols = cols_u8[slab_idx[in_comp]] if (cols_u8 is not None and len(cols_u8) == len(pts_m)) else None
+
+        # Check horizontal rectangularity: decompose L/T-shaped workstation islands into clean rectangular desks
+        cxs, cys = np.nonzero(comp_grid)
+        bb_cells = max(1, (int(cxs.max()) - int(cxs.min()) + 1) * (int(cys.max()) - int(cys.min()) + 1))
+        fill_2d = float(comp_grid.sum()) / float(bb_cells)
+        raw_dx = float((int(cxs.max()) - int(cxs.min()) + 1) * cell_m)
+        raw_dy = float((int(cys.max()) - int(cys.min()) + 1) * cell_m)
+
+        if fill_2d < 0.84 and max(raw_dx, raw_dy) >= 1.05:
+            cand_boxes_raw = _decompose_tabletop_grid_rects(
+                comp_grid, rx0, ry0, cell_m, z_floor, z_plane, max_rects=5, min_fill=0.82, min_cells=20
+            )
+        else:
+            lo_c = np.percentile(comp_pts, 2.0, axis=0)
+            hi_c = np.percentile(comp_pts, 98.0, axis=0)
+            cand_boxes_raw = [(float(lo_c[0]), float(hi_c[0]), float(lo_c[1]), float(hi_c[1]), z_floor, z_plane)]
+
+        # Optional SpatialLM 3D table prior: if a SpatialLM table box overlaps this floating group AND
+        # has strong horizontal point-cloud corroboration, lightly snap clipped margins toward it.
+        matching_sp = None
+        best_sp_hits = 0
+        for sbx in sp_table_boxes:
+            if abs(sbx[5] - z_plane) > 0.28:
+                continue
+            hits_g = sum(1 for it in grp if sbx[0] - 0.12 <= it["cx"] <= sbx[1] + 0.12 and sbx[2] - 0.12 <= it["cy"] <= sbx[3] + 0.12)
+            if hits_g > best_sp_hits:
+                best_sp_hits = hits_g
+                matching_sp = sbx
+
+        for raw_bx in cand_boxes_raw:
+            tx0, tx1, ty0, ty1, _, _ = raw_bx
+            # Ensure the desk covers the floating items that lie on/near this wing
+            wing_items = [
+                it
+                for it in grp
+                if (tx0 - 0.16 <= it["cx"] <= tx1 + 0.16) and (ty0 - 0.16 <= it["cy"] <= ty1 + 0.16)
+            ]
+            if not wing_items:
+                continue
+            if len(wing_items) == 1 and not wing_items[0]["is_strong_anchor"] and matching_sp is None:
+                continue
+
+            # If SpatialLM also detected this table and agrees on footprint, modestly include corroborated margin
+            if matching_sp is not None and best_sp_hits >= len(wing_items):
+                sp_ov_x = min(tx1, matching_sp[1]) - max(tx0, matching_sp[0])
+                sp_ov_y = min(ty1, matching_sp[3]) - max(ty0, matching_sp[2])
+                if sp_ov_x > 0.35 and sp_ov_y > 0.35:
+                    # Check that SpatialLM box has real tabletop points (not hallucinating into empty space)
+                    sp_pts_m = (
+                        (slab_pts[:, 0] >= matching_sp[0])
+                        & (slab_pts[:, 0] <= matching_sp[1])
+                        & (slab_pts[:, 1] >= matching_sp[2])
+                        & (slab_pts[:, 1] <= matching_sp[3])
+                    )
+                    if int(sp_pts_m.sum()) >= 200:
+                        tx0 = min(tx0, max(matching_sp[0], tx0 - 0.18))
+                        tx1 = max(tx1, min(matching_sp[1], tx1 + 0.18))
+                        ty0 = min(ty0, max(matching_sp[2], ty0 - 0.18))
+                        ty1 = max(ty1, min(matching_sp[3], ty1 + 0.18))
+
+            tx0, tx1, ty0, ty1 = _clamp_box_xy_to_interior_poly(tx0, tx1, ty0, ty1, interior_poly, margin_m=0.02)
+            dx_t, dy_t = tx1 - tx0, ty1 - ty0
+            if max(dx_t, dy_t) < 0.50 or min(dx_t, dy_t) < 0.38:
+                continue
+            if min(dx_t, dy_t) < 0.52:
+                # Expand narrow front-only edge strip slightly to plausible minimum desk depth
+                if dx_t >= dy_t:
+                    cy_t = 0.5 * (ty0 + ty1)
+                    ty0, ty1 = _clamp_box_xy_to_interior_poly(tx0, tx1, cy_t - 0.28, cy_t + 0.28, interior_poly, 0.02)[2:]
+                else:
+                    cx_t = 0.5 * (tx0 + tx1)
+                    tx0, tx1 = _clamp_box_xy_to_interior_poly(cx_t - 0.28, cx_t + 0.28, ty0, ty1, interior_poly, 0.02)[:2]
+
+            # Count corroborating horizontal tabletop points inside this final box
+            in_bx = (
+                (slab_pts[:, 0] >= tx0 - 0.02)
+                & (slab_pts[:, 0] <= tx1 + 0.02)
+                & (slab_pts[:, 1] >= ty0 - 0.02)
+                & (slab_pts[:, 1] <= ty1 + 0.02)
+            )
+            n_sup_pts = int(in_bx.sum())
+            if n_sup_pts < 120:
+                continue
+
+            z_top = float(np.clip(z_plane, z_floor + 0.44, z_floor + 0.92))
+            obb = manhattan_box_to_obb(tx0, tx1, ty0, ty1, z_floor, z_top, theta)
+
+            # Avoid duplicating an existing or already-recovered table/desk/cabinet
+            # (check fraction of the NEW candidate covered by an existing host, not vice-versa,
+            # so a tiny corner stub never blocks a full 1.6m desk around it!)
+            cand_c = obb.corners()
+            ca0, ca1 = cand_c.min(0), cand_c.max(0)
+            v_cand = float(np.prod(np.maximum(1e-4, ca1 - ca0)))
+            dup_host = False
+            for ex in list(existing_objects) + recovered:
+                ex_cat = (ex.profile.category or "").strip().lower()
+                if not (
+                    ex_cat in {"desk", "table", "dining table", "coffee table", "side table", "cabinet", "countertop"}
+                    or any(k in ex_cat for k in ("desk", "table", "cabinet", "countertop"))
+                ):
+                    continue
+                ec = ex.obb.corners()
+                ea0, ea1 = ec.min(0), ec.max(0)
+                inter = np.maximum(0.0, np.minimum(ca1, ea1) - np.maximum(ca0, ea0))
+                v_int = float(inter[0] * inter[1] * inter[2])
+                if v_int / max(v_cand, 1e-6) > 0.45:
+                    dup_host = True
+                    break
+            if dup_host:
+                continue
+
+            if cols_u8 is not None and len(cols_u8) == len(pts_m):
+                # Prefer exposed tabletop pixels (outside dark monitor/laptop footprints) for accurate surface color
+                exposed_mask = in_bx & (~seed_mask[ix_s, iy_s])
+                col_sel = exposed_mask if int(exposed_mask.sum()) >= 30 else in_bx
+                bx_cols = cols_u8[slab_idx[col_sel]]
+                med_rgb = np.median(bx_cols[:, :3], axis=0).astype(int)
+                rgba_top = (
+                    int(np.clip(med_rgb[0] + 18, 85, 246)),
+                    int(np.clip(med_rgb[1] + 18, 85, 246)),
+                    int(np.clip(med_rgb[2] + 18, 85, 246)),
+                    255,
+                )
+            else:
+                rgba_top = (232, 230, 226, 255)
+
+            desk_counter += 1
+            iid = f"support_desk_{desk_counter:02d}"
+            mesh_desk = _create_desk_mesh_world(tx0, tx1, ty0, ty1, z_floor, z_top, theta, rgba_top)
+            glb_rel = f"assets/structures/{iid}_stage5.glb"
+            mesh_desk.export(str(assets_dir / f"{iid}_stage5.glb"))
+
+            w_cm = max(tx1 - tx0, ty1 - ty0) * 100.0
+            d_cm = min(tx1 - tx0, ty1 - ty0) * 100.0
+            h_cm = (z_top - z_floor) * 100.0
+            is_desk = (z_top - z_floor >= 0.64) or any(it["is_strong_anchor"] for it in wing_items)
+            is_white = min(rgba_top[:3]) >= 185 and (max(rgba_top[:3]) - min(rgba_top[:3])) <= 30
+            fg_en = ("White Office Workstation Desk" if is_white else "Office Workstation Desk") if is_desk else "Rectangular Table"
+            fg_zh = ("白色办公工位桌" if is_white else "办公工位桌") if is_desk else "长方形桌子"
+            sup_ids = [it["iid"] for it in wing_items]
+
+            recovered.append(
+                ObjectInstance(
+                    instance_id=iid,
+                    obb=obb,
+                    profile=ObjectProfile(
+                        category="desk" if is_desk else "table",
+                        fine_grained_name=fg_en,
+                        volume_estimate=f"desk/table ({w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm)",
+                        color=[f"rgb({rgba_top[0]},{rgba_top[1]},{rgba_top[2]})"],
+                        material="laminated desktop & metal/wood legs",
+                        state="floor-standing workstation desk (recovered from cross-frame 3D support surface)",
+                        spatial_relation=f"standing on room floor supporting {len(sup_ids)} tabletop item(s)",
+                        description=(
+                            f"Stage 5 cross-frame 3D support-surface recovery ({fg_en}, "
+                            f"{w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm, {n_sup_pts} tabletop pts, supporting {', '.join(sup_ids[:6])})."
+                        ),
+                        confidence=0.90,
+                        source="stage5_3d_support_surface_recovery",
+                    ),
+                    mobility="semi_static",
+                    mesh_path=glb_rel,
+                    extra={
+                        "name_zh": fg_zh,
+                        "description_zh": (
+                            f"Stage 5 跨帧 3D 支撑面反推恢复的{fg_zh}"
+                            f"（实测尺寸 {w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm，支撑 {len(sup_ids)} 件桌面物体，落地贴合地面）。"
+                        ),
+                        "stage5_fixture": True,
+                        "stage5_role": "workstation_desk",
+                        "stage3_profiled": True,
+                        "is_complete_mesh": True,
+                        "supported_object_ids": sup_ids,
+                        "spatiallm_corroborated": matching_sp is not None,
+                        "manhattan_box": [tx0, tx1, ty0, ty1, z_floor, z_top],
+                    },
+                )
+            )
+            meta_boxes.append((iid, (tx0, tx1, ty0, ty1, z_floor, z_top), rgba_top))
+            blocking_boxes.append((tx0, tx1, ty0, ty1, z_floor, z_top))
+            print(
+                f"[stage5_support_3d] Recovered {iid} ({fg_zh}): {w_cm:.0f}x{d_cm:.0f}x{h_cm:.0f}cm, "
+                f"slab_pts={n_sup_pts}, supports={sup_ids}, spatiallm={matching_sp is not None}",
+                flush=True,
+            )
+
+    return recovered, meta_boxes
+
+
 def extract_builtin_elevations_and_fixtures(
     stage2_map_path: Path,
     stage4_map: SceneMap,
@@ -662,12 +1599,29 @@ def extract_builtin_elevations_and_fixtures(
     *,
     min_views: int = 8,
     min_pts: int = 3000,
+    stage4_qa_report: Path | None = None,
+    spatiallm_bboxes: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ObjectInstance], list[tuple[str, tuple[float, float, float, float, float, float], tuple[int, int, int, int]]]]:
-    """Recover built-in kitchen cabinetry, L-shaped upper cabinets, countertops, TV console & tall storage."""
+    """Recover built-in cabinetry, shelving, countertops, and heavily-occluded desks/tables."""
     assets_dir.mkdir(parents=True, exist_ok=True)
     stage2_dir = stage2_map_path.parent
     sg2 = SceneMap.load(stage2_map_path)
     existing_ids = {o.instance_id for o in stage4_map.objects}
+
+    qa_by_id: dict[str, dict[str, Any]] = {}
+    if stage4_qa_report is not None and stage4_qa_report.is_file():
+        try:
+            qdata = json.loads(stage4_qa_report.read_text(encoding="utf-8"))
+            for r in (qdata.get("accepted") or []) + (qdata.get("rejected") or []):
+                qa_by_id[str(r.get("instance_id", ""))] = r
+        except Exception:
+            pass
+
+    kitchen_anchors_m = []
+    for o in stage4_map.objects:
+        if o.profile.category in {"microwave", "toaster", "stove", "sink", "oven", "range hood"}:
+            kitchen_anchors_m.append(world_to_manhattan(o.obb.center_array()[None, :], theta)[0])
+    is_kitchen_scene = len(kitchen_anchors_m) >= 2
 
     # Architectural fixture candidates deferred from Stage 4 (multi-view verified built-ins)
     recovered: list[ObjectInstance] = []
@@ -679,7 +1633,12 @@ def extract_builtin_elevations_and_fixtures(
         cat = obj2.profile.category
         if iid in existing_ids:
             continue
-        if cat not in {"cabinet", "shelf", "wardrobe", "counter", "tv_cabinet", "sideboard"}:
+        cat_l = (cat or "").strip().lower()
+        is_builtin_storage = (
+            cat_l in {"cabinet", "shelf", "wardrobe", "counter", "tv_cabinet", "sideboard", "tv stand", "console", "vanity"}
+            or any(k in cat_l for k in ("cabinet", "shelf", "wardrobe", "sideboard", "tv stand", "console"))
+        )
+        if not is_builtin_storage:
             continue
         mv = int((obj2.extra or {}).get("merged_views", 0))
         npts = int((obj2.extra or {}).get("num_points_3d", 0))
@@ -709,7 +1668,7 @@ def extract_builtin_elevations_and_fixtures(
             # Ground floor-standing fixtures cleanly to z_floor
             if not is_upper and z0 < z_floor + 0.35:
                 z0 = z_floor
-            if not is_upper and not is_tall and z1 > z_floor + 0.72 and z1 < z_floor + 0.95:
+            if is_kitchen_scene and not is_upper and not is_tall and z1 > z_floor + 0.72 and z1 < z_floor + 0.95:
                 z1 = z_floor + 0.85  # crisp standard kitchen base cabinet height below worktop
 
             min_depth = 0.34 if is_upper else (0.42 if is_tall else 0.54)
@@ -724,41 +1683,56 @@ def extract_builtin_elevations_and_fixtures(
             sx0, sx1, sy0, sy1, sz0, sz1 = snapped
             obb = manhattan_box_to_obb(sx0, sx1, sy0, sy1, sz0, sz1, theta)
 
-            # Skip if heavily duplicated with an existing Stage 4 cabinet
-            if any(_boxes_overlap_3d(obb, ex.obb) > 0.55 and ex.profile.category == "cabinet" for ex in stage4_map.objects):
+            # Skip if heavily duplicated with an existing Stage 4 cabinet/shelf
+            if any(
+                _boxes_overlap_3d(obb, ex.obb) > 0.55
+                and any(k in ex.profile.category.lower() for k in ("cabinet", "shelf", "wardrobe", "tv stand", "sideboard"))
+                for ex in stage4_map.objects
+            ):
                 continue
 
             sub_id = f"{iid}_wing{w_idx + 1}" if len(wings) > 1 else iid
-            # Classify clean architectural role from elevation & dimensions
+            # Classify clean architectural role from elevation, scene context & measured RGB color
             width_cm = max(sx1 - sx0, sy1 - sy0) * 100.0
             depth_cm = min(sx1 - sx0, sy1 - sy0) * 100.0
             height_cm = (sz1 - sz0) * 100.0
+            is_warm_wood = rgba[0] > 125 and (rgba[0] - rgba[2]) > 22
 
             if is_upper:
-                fg_en = "Built-In Upper Kitchen Wall Cabinet" + (f" (Wing {w_idx + 1})" if len(wings) > 1 else "")
-                fg_zh = "嵌入式厨房上吊柜" + (f"（L型翼{w_idx + 1}）" if len(wings) > 1 else "")
+                if is_kitchen_scene:
+                    fg_en = "Built-In Upper Kitchen Wall Cabinet" + (f" (Wing {w_idx + 1})" if len(wings) > 1 else "")
+                    fg_zh = "嵌入式厨房上吊柜" + (f"（L型翼{w_idx + 1}）" if len(wings) > 1 else "")
+                    rgba_use = (236, 238, 240, 255)
+                else:
+                    fg_en = "Wall-Mounted Storage Shelf / Upper Cabinet"
+                    fg_zh = "壁挂置物架/吊柜"
+                    rgba_use = rgba
                 role = "upper_wall_cabinet"
-                rgba_use = (236, 238, 240, 255)
             elif is_tall:
-                fg_en = "Tall Wood Glass-Front Display Cabinet"
-                fg_zh = "高型木质玻璃展示柜"
+                if is_warm_wood:
+                    fg_en = "Tall Wood Glass-Front Display Cabinet"
+                    fg_zh = "高型木质玻璃展示柜"
+                    rgba_use = (165, 112, 68, 255)
+                else:
+                    fg_en = "Tall Freestanding Storage Rack / Shelf"
+                    fg_zh = "高型落地置物架/货架"
+                    rgba_use = rgba
                 role = "tall_display_cabinet"
-                rgba_use = (165, 112, 68, 255)
             elif (sx1 - sx0) > 1.2 and sz1 < z_floor + 0.75:
-                fg_en = "Long Light-Wood TV Console Sideboard"
-                fg_zh = "长款浅木色电视柜/边柜"
+                fg_en = "Long Light-Wood TV Console Sideboard" if is_warm_wood else "Long Low Storage Credenza"
+                fg_zh = "长款浅木色电视柜/边柜" if is_warm_wood else "长款低矮储物边柜"
                 role = "tv_console"
-                rgba_use = (196, 148, 96, 255)
-            elif width_cm < 90 and sz1 < z_floor + 0.90 and rgba[0] > 140 and rgba[2] < 130:
+                rgba_use = (196, 148, 96, 255) if is_warm_wood else rgba
+            elif width_cm < 90 and sz1 < z_floor + 0.90 and is_warm_wood:
                 fg_en = "Light-Wood Hallway Side Cabinet"
                 fg_zh = "浅木色玄关边柜"
                 role = "hallway_cabinet"
                 rgba_use = (188, 138, 86, 255)
             else:
-                fg_en = "Built-In Lower Kitchen Base Cabinet"
-                fg_zh = "嵌入式厨房落地地柜"
+                fg_en = "Built-In Lower Kitchen Base Cabinet" if is_kitchen_scene else "Floor-Standing Storage Cabinet"
+                fg_zh = "嵌入式厨房落地地柜" if is_kitchen_scene else "落地储物柜"
                 role = "lower_base_cabinet"
-                rgba_use = (232, 232, 228, 255)
+                rgba_use = (232, 232, 228, 255) if is_kitchen_scene else rgba
 
             mesh = _create_colored_box_mesh_world(sx0, sx1, sy0, sy1, sz0, sz1, theta, rgba_use)
             glb_rel = f"assets/structures/{sub_id}_stage5.glb"
@@ -768,14 +1742,14 @@ def extract_builtin_elevations_and_fixtures(
                 instance_id=sub_id,
                 obb=obb,
                 profile=ObjectProfile(
-                    category="cabinet",
+                    category="shelf" if (cat == "shelf" and not is_kitchen_scene) else "cabinet",
                     fine_grained_name=fg_en,
                     volume_estimate=f"built-in architectural unit ({width_cm:.0f}×{depth_cm:.0f}×{height_cm:.0f} cm)",
                     color=[f"rgb({rgba_use[0]},{rgba_use[1]},{rgba_use[2]})"],
-                    material="laminated wood / painted cabinet board",
-                    state="installed flush against architectural wall",
+                    material="laminated wood / painted metal & board",
+                    state="installed against wall or standing on floor",
                     spatial_relation="built-in architectural elevation fixture",
-                    description=f"Stage 5 recovered architectural fixture ({fg_en}, {width_cm:.0f}×{depth_cm:.0f}×{height_cm:.0f} cm) snapped to verified wall.",
+                    description=f"Stage 5 recovered architectural fixture ({fg_en}, {width_cm:.0f}×{depth_cm:.0f}×{height_cm:.0f} cm).",
                     confidence=0.90,
                     source="stage5_architectural_fixture",
                 ),
@@ -783,7 +1757,7 @@ def extract_builtin_elevations_and_fixtures(
                 mesh_path=glb_rel,
                 extra={
                     "name_zh": fg_zh,
-                    "description_zh": f"Stage 5 恢复的建筑级固定立面橱柜（{fg_zh}，尺寸 {width_cm:.0f}×{depth_cm:.0f}×{height_cm:.0f} cm），贴合实测墙面。",
+                    "description_zh": f"Stage 5 恢复的建筑级立面柜体/货架（{fg_zh}，尺寸 {width_cm:.0f}×{depth_cm:.0f}×{height_cm:.0f} cm）。",
                     "stage5_fixture": True,
                     "stage5_role": role,
                     "source_stage2_id": iid,
@@ -796,11 +1770,6 @@ def extract_builtin_elevations_and_fixtures(
             manhattan_boxes_meta.append((sub_id, snapped, rgba_use))
 
     # 2. Extract Kitchen L-Shaped Countertop Elevation directly from horizontal LiDAR worktop points
-    #    Find kitchen corner zone from kitchen appliances (microwave/toaster/stove/sink)
-    kitchen_anchors_m = []
-    for o in stage4_map.objects:
-        if o.profile.category in {"microwave", "toaster", "stove", "sink", "oven", "range hood"}:
-            kitchen_anchors_m.append(world_to_manhattan(o.obb.center_array()[None, :], theta)[0])
     if len(kitchen_anchors_m) >= 3:
         ka = np.asarray(kitchen_anchors_m)
         kx0, ky0 = ka[:, 0].min() - 1.1, ka[:, 1].min() - 1.0
@@ -865,6 +1834,170 @@ def extract_builtin_elevations_and_fixtures(
                 )
                 manhattan_boxes_meta.append((ct_id, snapped_ct, rgba_ct))
 
+    # 3. Recover heavily-occluded desks/tables confidently detected in Stage 2 (+ SigLIP / 3D support confirmed)
+    #    whose legs/underside were blocked by chairs/monitors/people during single-view Stage 4 gen.
+    stage4_tabletop_boxes_m: list[tuple[float, float, float, float, float, float]] = []
+    for ex_o in stage4_map.objects:
+        ex_cat = (ex_o.profile.category or "").strip().lower()
+        if ex_cat in _TABLETOP_SUPPORT_SEEKER_CATS or any(
+            k in ex_cat for k in ("monitor", "laptop", "keyboard", "book", "printer")
+        ):
+            cm_ex = world_to_manhattan(ex_o.obb.corners(), theta)
+            stage4_tabletop_boxes_m.append(
+                (
+                    float(cm_ex[:, 0].min()),
+                    float(cm_ex[:, 0].max()),
+                    float(cm_ex[:, 1].min()),
+                    float(cm_ex[:, 1].max()),
+                    float(cm_ex[:, 2].min()),
+                    float(cm_ex[:, 2].max()),
+                )
+            )
+
+    for obj2 in sg2.objects:
+        iid = obj2.instance_id
+        cat = obj2.profile.category
+        if iid in existing_ids or cat not in {"desk", "table", "dining table", "coffee table"}:
+            continue
+        mv = int((obj2.extra or {}).get("merged_views", 0))
+        npts = int((obj2.extra or {}).get("num_points_3d", 0))
+        if mv < 2 or npts < 180 or not obj2.pointcloud_path:
+            continue
+        ply_p = stage2_dir / obj2.pointcloud_path
+        if not ply_p.is_file():
+            continue
+
+        pc_obj = trimesh.load(str(ply_p), process=False)
+        p_w = np.asarray(pc_obj.vertices, dtype=np.float64)
+        if p_w.shape[0] < 120:
+            continue
+        pm = world_to_manhattan(p_w, theta)
+        lo = np.percentile(pm, 3, axis=0)
+        hi = np.percentile(pm, 97, axis=0)
+        dx, dy = float(hi[0] - lo[0]), float(hi[1] - lo[1])
+        dz_obs = float(hi[2] - lo[2])
+        z_top_raw = float(hi[2])
+        # Must sit at realistic table/desk height (0.42m .. 1.05m above floor) and reasonable horizontal span
+        if max(dx, dy) < 0.42 or not (z_floor + 0.42 <= z_top_raw <= z_floor + 1.15):
+            continue
+
+        # Count verified Stage 4 tabletop items physically resting on this Stage 2 desk surface
+        n_supported_s4 = sum(
+            1
+            for sx0, sx1, sy0, sy1, sz0, _sz1 in stage4_tabletop_boxes_m
+            if (lo[0] - 0.12 <= 0.5 * (sx0 + sx1) <= hi[0] + 0.12)
+            and (lo[1] - 0.12 <= 0.5 * (sy0 + sy1) <= hi[1] + 0.12)
+            and (z_top_raw - 0.16 <= sz0 <= z_top_raw + 0.14)
+        )
+        strong_3d_tabletop = (
+            (mv >= 6 and npts >= 1000 and max(dx, dy) >= 0.70 and dz_obs <= 0.35)
+            or (n_supported_s4 >= 1 and npts >= 350 and max(dx, dy) >= 0.55)
+        )
+
+        qa_rec = qa_by_id.get(iid)
+        # Require strong multi-view 3D tabletop evidence OR SigLIP semantic confirmation + clean height
+        if qa_rec is not None:
+            margin_q = float(qa_rec.get("siglip_margin", 0.0))
+            iou_q = float(qa_rec.get("mv_iou", 0.0))
+            if strong_3d_tabletop:
+                if margin_q < -0.8 and n_supported_s4 == 0:
+                    continue
+            elif margin_q < 2.0 and not (iou_q >= 0.65 and mv >= 2):
+                continue
+        elif not strong_3d_tabletop and (mv < max(3, min_views - 2) or npts < 450):
+            continue
+
+        z_top = float(np.clip(z_top_raw, z_floor + 0.52, z_floor + 0.85))
+        x0, x1, y0, y1 = float(lo[0]), float(hi[0]), float(lo[1]), float(hi[1])
+        # Expand front-only tabletop strips to realistic minimum desk depth (0.58m) cleanly along its short axis
+        min_d = 0.58
+        if dx >= dy and dy < min_d:
+            cy = 0.5 * (y0 + y1)
+            y0, y1 = cy - 0.5 * min_d, cy + 0.5 * min_d
+        elif dy > dx and dx < min_d:
+            cx = 0.5 * (x0 + x1)
+            x0, x1 = cx - 0.5 * min_d, cx + 0.5 * min_d
+        x0, x1, y0, y1 = _clamp_box_xy_to_interior_poly(x0, x1, y0, y1, interior_poly, margin_m=0.02)
+
+        obb = manhattan_box_to_obb(x0, x1, y0, y1, z_floor, z_top, theta)
+        # Skip if heavily duplicated with an existing Stage 4 or already-recovered table/desk
+        if any(
+            _boxes_overlap_3d(obb, ex.obb) > 0.48
+            and ex.profile.category in {"desk", "table", "dining table", "coffee table"}
+            for ex in list(stage4_map.objects) + recovered
+        ):
+            continue
+
+        if hasattr(pc_obj, "colors") and pc_obj.colors is not None and len(pc_obj.colors) == len(p_w):
+            med_rgb = np.median(np.asarray(pc_obj.colors)[:, :3], axis=0).astype(int)
+            rgba_top = (
+                int(np.clip(med_rgb[0] + 24, 90, 245)),
+                int(np.clip(med_rgb[1] + 24, 90, 245)),
+                int(np.clip(med_rgb[2] + 24, 90, 245)),
+                255,
+            )
+        else:
+            rgba_top = (228, 226, 222, 255)
+
+        mesh_desk = _create_desk_mesh_world(x0, x1, y0, y1, z_floor, z_top, theta, rgba_top)
+        glb_rel = f"assets/structures/{iid}_stage5.glb"
+        mesh_desk.export(str(assets_dir / f"{iid}_stage5.glb"))
+        w_cm = max(x1 - x0, y1 - y0) * 100.0
+        d_cm = min(x1 - x0, y1 - y0) * 100.0
+        h_cm = (z_top - z_floor) * 100.0
+        is_desk = cat == "desk" or (z_top - z_floor >= 0.66)
+        fg_en = "Office Workstation Desk" if is_desk else "Rectangular Table"
+        fg_zh = "办公工位桌" if is_desk else "长方形桌子"
+
+        recovered.append(
+            ObjectInstance(
+                instance_id=iid,
+                obb=obb,
+                profile=ObjectProfile(
+                    category="desk" if is_desk else "table",
+                    fine_grained_name=fg_en,
+                    volume_estimate=f"desk/table ({w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm)",
+                    color=[f"rgb({rgba_top[0]},{rgba_top[1]},{rgba_top[2]})"],
+                    material="laminated desktop & metal/wood legs",
+                    state="floor-standing workstation desk (recovered from occluded multi-view RGB-D)",
+                    spatial_relation="standing on office/room floor",
+                    description=f"Stage 5 architectural desk/table recovery ({fg_en}, {w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm) from {mv} views.",
+                    confidence=0.88,
+                    source="stage5_occluded_furniture_recovery",
+                ),
+                mobility="semi_static",
+                mesh_path=glb_rel,
+                observed_frame_ids=list(obj2.observed_frame_ids or []),
+                extra={
+                    "name_zh": fg_zh,
+                    "description_zh": f"Stage 5 从多视角遮挡点云补全的{fg_zh}（实测尺寸 {w_cm:.0f}×{d_cm:.0f}×{h_cm:.0f} cm，{mv} 个观测视角），落地贴合地面。",
+                    "stage5_fixture": True,
+                    "stage5_role": "workstation_desk",
+                    "source_stage2_id": iid,
+                    "stage3_profiled": True,
+                    "is_complete_mesh": True,
+                    "manhattan_box": [x0, x1, y0, y1, z_floor, z_top],
+                },
+            )
+        )
+        manhattan_boxes_meta.append((iid, (x0, x1, y0, y1, z_floor, z_top), rgba_top))
+
+    # 4. Cross-frame 3D support-surface recovery for any remaining floating tabletop object groups
+    #    whose supporting table/desk was missed or fragmented across single-frame 2D views.
+    sup_rec, sup_meta = recover_missing_support_tables_3d(
+        existing_objects=list(stage4_map.objects) + recovered,
+        pts_m=pts_m,
+        cols_u8=cols_u8,
+        walls=walls,
+        interior_poly=interior_poly,
+        z_floor=z_floor,
+        theta=theta,
+        assets_dir=assets_dir,
+        spatiallm_bboxes=spatiallm_bboxes,
+    )
+    recovered.extend(sup_rec)
+    manhattan_boxes_meta.extend(sup_meta)
+
     return recovered, manhattan_boxes_meta
 
 
@@ -915,7 +2048,10 @@ def extract_ground_polylines(
         )
 
     # 3. Floor-standing large furniture & built-in footprints
-    floor_cats = {"sofa", "coffee table", "table", "cabinet", "washer", "stool", "chair", "speaker", "countertop"}
+    floor_cats = {
+        "sofa", "coffee table", "table", "cabinet", "bathroom vanity", "washer",
+        "stool", "chair", "speaker", "countertop", "bathtub", "toilet", "bed", "desk",
+    }
     for obj in all_objects:
         if obj.profile.category not in floor_cats:
             continue
@@ -1496,8 +2632,19 @@ def render_stage5_3d_overview(
         else:
             fc = np.full((len(f), 3), [190, 198, 210], dtype=np.uint8)
         if len(f) < 600:
-            v_sub, f_sub, orig_idx = trimesh.remesh.subdivide_to_size(v_m, f, max_edge=max_edge, max_iter=5, return_index=True)
-            return v_sub, f_sub.astype(np.int32), fc[orig_idx]
+            try:
+                v_sub, f_sub, orig_idx = trimesh.remesh.subdivide_to_size(
+                    v_m, f, max_edge=max_edge, max_iter=6, return_index=True
+                )
+                return v_sub, f_sub.astype(np.int32), fc[orig_idx]
+            except ValueError:
+                v_sub, f_sub, orig_idx = v_m, f, np.arange(len(f), dtype=np.int64)
+                for _ in range(3):
+                    if len(f_sub) >= 1200:
+                        break
+                    v_sub, f_sub, sub_idx = trimesh.remesh.subdivide(v_sub, f_sub, return_index=True)
+                    orig_idx = orig_idx[sub_idx]
+                return v_sub, f_sub.astype(np.int32), fc[orig_idx]
         # Keep watertight topology (use fast_simplification if very dense; NEVER stride faces!)
         if len(f) > 5000:
             try:
@@ -1634,6 +2781,9 @@ def export_portable_hd_object_views(
     ARKitScenes, TUM RGB-D, and uploaded phone videos even if temporary work directories are removed.
     """
     if stage4_inputs_dir is None or not stage4_inputs_dir.is_dir():
+        existing_views = map_out_dir / "assets" / "views"
+        if existing_views.is_dir():
+            return sum(1 for p in existing_views.glob("*/views_bundle.json") if p.is_file())
         return 0
 
     views_out_root = map_out_dir / "assets" / "views"
@@ -1682,8 +2832,19 @@ def export_portable_hd_object_views(
         for v in chosen:
             src_rgb = Path(str(v["rgb_path"])).resolve()
             if src_rgb not in copied_kfs:
-                kf_name = f"kf_{len(copied_kfs):04d}{src_rgb.suffix.lower() or '.jpg'}"
-                shutil.copy2(src_rgb, kf_out_root / kf_name)
+                ext_low = src_rgb.suffix.lower()
+                if ext_low in {".jpg", ".jpeg"}:
+                    kf_name = f"kf_{len(copied_kfs):04d}.jpg"
+                    shutil.copy2(src_rgb, kf_out_root / kf_name)
+                else:
+                    # Transcode raw PNG keyframes (e.g. 1920x1440 ARKit `wide`) to crisp JPEG q=92 (~15x smaller)
+                    kf_name = f"kf_{len(copied_kfs):04d}.jpg"
+                    try:
+                        with Image.open(src_rgb) as im_kf:
+                            im_kf.convert("RGB").save(kf_out_root / kf_name, format="JPEG", quality=92, optimize=True)
+                    except Exception:
+                        kf_name = f"kf_{len(copied_kfs):04d}{ext_low or '.jpg'}"
+                        shutil.copy2(src_rgb, kf_out_root / kf_name)
                 copied_kfs[src_rgb] = f"assets/keyframes/{kf_name}"
             pv = {
                 "rank": v.get("rank", 0),
@@ -1736,6 +2897,298 @@ def export_portable_hd_object_views(
         exported_objs += 1
 
     return exported_objs
+
+
+def expand_walls_to_contain_objects(
+    walls: list[VerifiedWall],
+    interior_poly: Polygon,
+    objects: list[ObjectInstance],
+    map_dir: Path | None,
+    pts_m: np.ndarray,
+    theta: float,
+    *,
+    raw_windows: list[dict[str, Any]] | None = None,
+    margin_m: float = 0.03,
+    max_expand_m: float = 0.75,
+    min_support_pts: int = 25,
+) -> tuple[list[VerifiedWall], Polygon, list[str]]:
+    """Expand misaligned outer perimeter walls outward so verified indoor furniture stays inside the room.
+
+    Guards against false expansion by requiring:
+      1. Only outer boundary walls of `interior_poly` (never interior room-dividing partitions) may expand.
+      2. A non-wall-art indoor object protrudes past the wall by `0.015..max_expand_m` meters AND real
+         fused RGB-D points (`pts_m`) reach within 0.18 m of the object's protruding outer edge.
+      3. Adjacent perpendicular wall endpoints extend cleanly to the new corner while preserving exact
+         world coordinates of any existing doors/windows (`opening_t0/t1`).
+      4. If an expanded wall carries a heuristic `window` opening not backed by `raw_windows`, clear it
+         (since a misplaced wall cutting inside the room falsely triggers exterior-depth window heuristics).
+    """
+    if not walls or not objects or interior_poly.is_empty:
+        return walls, interior_poly, []
+
+    wall_art_cats = {
+        "poster", "painting", "picture", "picture frame", "sign",
+        "whiteboard", "board", "mirror", "clock", "tv",
+    }
+    minx, miny, maxx, maxy = [float(v) for v in interior_poly.bounds]
+
+    # Collect Manhattan XY footprints of non-wall-art indoor objects
+    obj_boxes: list[tuple[str, float, float, float, float]] = []
+    for obj in objects:
+        if (obj.extra or {}).get("stage5_fixture"):
+            continue
+        cat_l = obj.profile.category.strip().lower()
+        if cat_l in wall_art_cats:
+            continue
+        pts_o: np.ndarray | None = None
+        if map_dir is not None and obj.mesh_path:
+            mp = map_dir / obj.mesh_path
+            if mp.is_file():
+                try:
+                    m = trimesh.load(str(mp), force="mesh", process=False)
+                    if isinstance(m, trimesh.Trimesh) and len(m.vertices) >= 4:
+                        pts_o = world_to_manhattan(np.asarray(m.vertices, dtype=np.float64), theta)
+                except Exception:
+                    pts_o = None
+        if pts_o is None:
+            pts_o = world_to_manhattan(obj.obb.corners(), theta)
+        ox0, ox1 = float(pts_o[:, 0].min()), float(pts_o[:, 0].max())
+        oy0, oy1 = float(pts_o[:, 1].min()), float(pts_o[:, 1].max())
+        obj_boxes.append((obj.instance_id, ox0, ox1, oy0, oy1))
+
+    if not obj_boxes:
+        return walls, interior_poly, []
+
+    # Prepare wall-height RGB-D points for real-scan support verification
+    z_floor = min(w.z_floor for w in walls)
+    z_ceil = max(w.z_ceil for w in walls)
+    if pts_m is not None and len(pts_m) > 0:
+        wall_pts = pts_m[(pts_m[:, 2] > z_floor + 0.12) & (pts_m[:, 2] < z_ceil - 0.08)]
+    else:
+        wall_pts = np.zeros((0, 3), dtype=np.float64)
+
+    # Pre-transform SpatialLM raw_windows into Manhattan XY for false-window validation
+    raw_win_m: list[np.ndarray] = []
+    if raw_windows is not None:
+        for w_item in raw_windows:
+            pos = w_item.get("position")
+            if pos and len(pos) >= 3:
+                pm = world_to_manhattan(np.array([[float(pos[0]), float(pos[1]), float(pos[2])]]), theta)[0]
+                raw_win_m.append(pm[:2])
+
+    # Clone walls so caller's input list is never mutated in-place
+    new_walls: list[VerifiedWall] = [
+        VerifiedWall(
+            wall_id=w.wall_id,
+            a_m=np.asarray(w.a_m, dtype=np.float64).copy(),
+            b_m=np.asarray(w.b_m, dtype=np.float64).copy(),
+            z_floor=w.z_floor,
+            z_ceil=w.z_ceil,
+            thickness=w.thickness,
+            support_pts=w.support_pts,
+            coverage=w.coverage,
+            is_interior=w.is_interior,
+            inward_n_m=tuple(w.inward_n_m),
+            opening_type=w.opening_type,
+            opening_t0=w.opening_t0,
+            opening_t1=w.opening_t1,
+            opening_z0=w.opening_z0,
+            opening_z1=w.opening_z1,
+        )
+        for w in walls
+    ]
+
+    new_poly = interior_poly
+    expanded_ids: list[str] = []
+
+    for idx, w in enumerate(new_walls):
+        in_n = np.asarray(w.inward_n_m, dtype=np.float64)
+        is_v = abs(w.b_m[0] - w.a_m[0]) < abs(w.b_m[1] - w.a_m[1])
+        is_h = not is_v
+
+        side: str | None = None
+        if is_v and in_n[0] > 0.5 and abs(0.5 * (w.a_m[0] + w.b_m[0]) - minx) < 0.08:
+            side = "left"
+        elif is_v and in_n[0] < -0.5 and abs(0.5 * (w.a_m[0] + w.b_m[0]) - maxx) < 0.08:
+            side = "right"
+        elif is_h and in_n[1] > 0.5 and abs(0.5 * (w.a_m[1] + w.b_m[1]) - miny) < 0.08:
+            side = "bottom"
+        elif is_h and in_n[1] < -0.5 and abs(0.5 * (w.a_m[1] + w.b_m[1]) - maxy) < 0.08:
+            side = "top"
+        if side is None:
+            continue
+
+        old_a = w.a_m.copy()
+        old_b = w.b_m.copy()
+        wx0, wx1 = min(old_a[0], old_b[0]), max(old_a[0], old_b[0])
+        wy0, wy1 = min(old_a[1], old_b[1]), max(old_a[1], old_b[1])
+
+        target_coord: float | None = None
+        if side == "left":
+            cur_x = 0.5 * (old_a[0] + old_b[0])
+            best_x = cur_x
+            for _iid, ox0, ox1, oy0, oy1 in obj_boxes:
+                if oy1 < wy0 - 0.15 or oy0 > wy1 + 0.15:
+                    continue
+                # Object must overlap/border the room wall (not a distant outlier outside the room)
+                if ox1 < cur_x - 0.25:
+                    continue
+                protrude = cur_x - ox0
+                if 0.015 < protrude <= max_expand_m:
+                    if len(wall_pts) > 0:
+                        sup = wall_pts[
+                            (wall_pts[:, 1] >= oy0 - 0.25)
+                            & (wall_pts[:, 1] <= oy1 + 0.25)
+                            & (wall_pts[:, 0] >= ox0 - 0.20)
+                            & (wall_pts[:, 0] <= cur_x - 0.01)
+                        ]
+                        if len(sup) < min_support_pts or float(sup[:, 0].min()) > ox0 + 0.18:
+                            continue
+                    best_x = min(best_x, ox0 - margin_m)
+            if best_x < cur_x - 0.01:
+                target_coord = best_x
+        elif side == "right":
+            cur_x = 0.5 * (old_a[0] + old_b[0])
+            best_x = cur_x
+            for _iid, ox0, ox1, oy0, oy1 in obj_boxes:
+                if oy1 < wy0 - 0.15 or oy0 > wy1 + 0.15:
+                    continue
+                if ox0 > cur_x + 0.25:
+                    continue
+                protrude = ox1 - cur_x
+                if 0.015 < protrude <= max_expand_m:
+                    if len(wall_pts) > 0:
+                        sup = wall_pts[
+                            (wall_pts[:, 1] >= oy0 - 0.25)
+                            & (wall_pts[:, 1] <= oy1 + 0.25)
+                            & (wall_pts[:, 0] >= cur_x + 0.01)
+                            & (wall_pts[:, 0] <= ox1 + 0.20)
+                        ]
+                        if len(sup) < min_support_pts or float(sup[:, 0].max()) < ox1 - 0.18:
+                            continue
+                    best_x = max(best_x, ox1 + margin_m)
+            if best_x > cur_x + 0.01:
+                target_coord = best_x
+        elif side == "bottom":
+            cur_y = 0.5 * (old_a[1] + old_b[1])
+            best_y = cur_y
+            for _iid, ox0, ox1, oy0, oy1 in obj_boxes:
+                if ox1 < wx0 - 0.15 or ox0 > wx1 + 0.15:
+                    continue
+                if oy1 < cur_y - 0.25:
+                    continue
+                protrude = cur_y - oy0
+                if 0.015 < protrude <= max_expand_m:
+                    if len(wall_pts) > 0:
+                        sup = wall_pts[
+                            (wall_pts[:, 0] >= ox0 - 0.25)
+                            & (wall_pts[:, 0] <= ox1 + 0.25)
+                            & (wall_pts[:, 1] >= oy0 - 0.20)
+                            & (wall_pts[:, 1] <= cur_y - 0.01)
+                        ]
+                        if len(sup) < min_support_pts or float(sup[:, 1].min()) > oy0 + 0.18:
+                            continue
+                    best_y = min(best_y, oy0 - margin_m)
+            if best_y < cur_y - 0.01:
+                target_coord = best_y
+        elif side == "top":
+            cur_y = 0.5 * (old_a[1] + old_b[1])
+            best_y = cur_y
+            for _iid, ox0, ox1, oy0, oy1 in obj_boxes:
+                if ox1 < wx0 - 0.15 or ox0 > wx1 + 0.15:
+                    continue
+                if oy0 > cur_y + 0.25:
+                    continue
+                protrude = oy1 - cur_y
+                if 0.015 < protrude <= max_expand_m:
+                    if len(wall_pts) > 0:
+                        sup = wall_pts[
+                            (wall_pts[:, 0] >= ox0 - 0.25)
+                            & (wall_pts[:, 0] <= ox1 + 0.25)
+                            & (wall_pts[:, 1] >= cur_y + 0.01)
+                            & (wall_pts[:, 1] <= oy1 + 0.20)
+                        ]
+                        if len(sup) < min_support_pts or float(sup[:, 1].max()) < oy1 - 0.18:
+                            continue
+                    best_y = max(best_y, oy1 + margin_m)
+            if best_y > cur_y + 0.01:
+                target_coord = best_y
+
+        if target_coord is None:
+            continue
+
+        # Shift wall outward and sweep interior_poly cleanly
+        axis_idx = 0 if side in {"left", "right"} else 1
+        old_coord = float(0.5 * (old_a[axis_idx] + old_b[axis_idx]))
+        w.a_m[axis_idx] = target_coord
+        w.b_m[axis_idx] = target_coord
+
+        if axis_idx == 0:
+            sweep = shapely_box(min(old_coord, target_coord), wy0, max(old_coord, target_coord), wy1)
+        else:
+            sweep = shapely_box(wx0, min(old_coord, target_coord), wx1, max(old_coord, target_coord))
+        merged_poly = unary_union([new_poly, sweep])
+        if merged_poly.geom_type == "Polygon" and not merged_poly.is_empty:
+            new_poly = merged_poly.simplify(0.005, preserve_topology=True)
+
+        # Extend adjacent perpendicular walls & preserve exact world coordinates of their doors/windows
+        for j, nw in enumerate(new_walls):
+            if j == idx:
+                continue
+            nw_is_v = abs(nw.b_m[0] - nw.a_m[0]) < abs(nw.b_m[1] - nw.a_m[1])
+            if nw_is_v == is_v:
+                continue
+
+            old_nw_a = nw.a_m.copy()
+            old_nw_b = nw.b_m.copy()
+            touched = False
+            for corner in (old_a, old_b):
+                if float(np.linalg.norm(nw.a_m - corner)) < 0.12:
+                    nw.a_m[axis_idx] = target_coord
+                    touched = True
+                if float(np.linalg.norm(nw.b_m - corner)) < 0.12:
+                    nw.b_m[axis_idx] = target_coord
+                    touched = True
+
+            if touched and nw.opening_type is not None:
+                old_ab = old_nw_b - old_nw_a
+                old_L = float(np.linalg.norm(old_ab))
+                new_ab = nw.b_m - nw.a_m
+                new_L = float(np.linalg.norm(new_ab))
+                if old_L > 1e-4 and new_L > 1e-4:
+                    u_old = old_ab / old_L
+                    u_new = new_ab / new_L
+                    p0_m = old_nw_a + u_old * nw.opening_t0
+                    p1_m = old_nw_a + u_old * nw.opening_t1
+                    nt0 = float(np.dot(p0_m - nw.a_m, u_new))
+                    nt1 = float(np.dot(p1_m - nw.a_m, u_new))
+                    t_lo, t_hi = min(nt0, nt1), max(nt0, nt1)
+                    nw.opening_t0 = float(np.clip(t_lo, 0.06, max(0.08, new_L - 0.12)))
+                    nw.opening_t1 = float(np.clip(t_hi, nw.opening_t0 + 0.05, max(nw.opening_t0 + 0.06, new_L - 0.06)))
+
+        # False-window guard: clear unverified heuristic window on the expanded solid wall
+        if w.opening_type == "window" and raw_windows is not None:
+            has_sp_win = False
+            for wp in raw_win_m:
+                if axis_idx == 0:
+                    d_perp = min(abs(float(wp[0]) - old_coord), abs(float(wp[0]) - target_coord))
+                    in_span = (wy0 - 0.30) <= float(wp[1]) <= (wy1 + 0.30)
+                else:
+                    d_perp = min(abs(float(wp[1]) - old_coord), abs(float(wp[1]) - target_coord))
+                    in_span = (wx0 - 0.30) <= float(wp[0]) <= (wx1 + 0.30)
+                if d_perp <= 0.55 and in_span:
+                    has_sp_win = True
+                    break
+            if not has_sp_win:
+                w.opening_type = None
+                w.opening_t0 = 0.0
+                w.opening_t1 = 0.0
+                w.opening_z0 = 0.0
+                w.opening_z1 = 0.0
+
+        expanded_ids.append(w.wall_id)
+
+    return new_walls, new_poly, expanded_ids
 
 
 def _mount_wall_art_proud_of_walls(
@@ -1826,67 +3279,214 @@ def _mount_wall_art_proud_of_walls(
     return adjusted
 
 
-def run_stage5_pipeline(
+def _ground_and_declip_objects_in_shell(
+    objects: list[ObjectInstance],
+    map_out_dir: Path,
+    walls: list[VerifiedWall],
+    z_floor: float,
+    theta: float,
     *,
-    stage2_map_path: Path,
-    stage4_map_dir: Path,
+    wall_clearance_m: float = 0.008,
+    max_wall_push_m: float = 0.16,
+) -> int:
+    """Physically ground floor-standing objects to `z_floor` and pull freestanding items out of wall slabs.
+
+    - Floor grounding: shifts objects resting near `z_floor` (`[-0.14m, +0.12m]`) flush onto the floor
+      while strictly preserving wall-mounted / countertop / hanging fixtures (e.g. wall-hung vanities,
+      sinks, towels, paper towels, posters).
+    - Wall de-clipping: gently shifts freestanding floor objects (e.g. trash cans, toilet brushes,
+      baskets, toilets, chairs) inward along a wall's inward normal if they penetrate past the inner
+      wall face, preventing walls from slicing through objects in 3D view.
+    """
+    from scenedex.pipeline.uv_texturing import compress_glb_images_to_jpeg
+
+    non_floor_cats = {
+        "poster", "painting", "picture", "picture frame", "sign", "whiteboard",
+        "board", "mirror", "clock", "tv", "television", "monitor", "screen",
+        "paper towel", "towel", "sink", "faucet", "pillow", "cushion", "blanket",
+        "curtain", "blinds", "light", "ceiling light", "chandelier", "sconce",
+    }
+    embedded_wall_cats = {
+        "bathtub", "bathroom vanity", "vanity", "cabinet", "kitchen cabinet",
+        "wardrobe", "radiator", "countertop", "counter", "shelf", "bookshelf",
+        "washer", "washing machine", "dishwasher", "oven", "refrigerator",
+    }
+    wide_floor_standing_cats = {
+        "tv stand", "sofa", "couch", "chair", "dining chair", "armchair", "office chair",
+        "stool", "footstool", "ottoman", "table", "coffee table", "dining table", "desk",
+        "refrigerator", "washer", "washing machine", "dishwasher", "bathtub", "toilet",
+        "wardrobe", "dresser", "nightstand", "sideboard",
+    }
+    wall_mounted_keywords = ("wall", "upper", "hanging", "suspended", "floating", "vanity", "吊柜", "壁挂", "壁柜")
+    adjusted = 0
+    for obj in objects:
+        ex = obj.extra or {}
+        if ex.get("stage5_fixture") or not obj.mesh_path:
+            continue
+        cat_l = obj.profile.category.strip().lower()
+        if cat_l in non_floor_cats:
+            continue
+        mp = map_out_dir / obj.mesh_path
+        if not mp.is_file():
+            continue
+
+        try:
+            loaded = trimesh.load(str(mp), force="mesh", process=False)
+            if not isinstance(loaded, trimesh.Trimesh) or len(loaded.vertices) == 0:
+                continue
+            verts_w = np.asarray(loaded.vertices, dtype=np.float64)
+            z_min = float(verts_w[:, 2].min())
+            dz = 0.0
+            # Ground to floor when within realistic floor-contact band.
+            # Explicitly floor-standing furniture & base cabinets get a wider [-0.24m, +0.28m] band
+            # while strictly preserving wall-hung vanities, upper wall cabinets, and mid-height ovens!
+            ap_mtype = str(((ex.get("amodal_prior") or {}).get("mounting_type")) or "").strip().lower()
+            fg_l = (obj.profile.fine_grained_name or "").strip().lower()
+            is_wall_hung_hint = (ap_mtype == "wall_mounted") or any(k in fg_l or k in cat_l for k in wall_mounted_keywords)
+            is_floor_base_cab = ("cabinet" in cat_l) and (not is_wall_hung_hint)
+            use_wide_band = (cat_l in wide_floor_standing_cats) or is_floor_base_cab
+            lo_tol = 0.24 if use_wide_band else 0.14
+            hi_tol = 0.28 if use_wide_band else 0.12
+            if (z_floor - lo_tol) <= z_min <= (z_floor + hi_tol) and abs(z_floor - z_min) > 0.004:
+                dz = float(z_floor - z_min)
+
+            shift_m_xy = np.zeros(2, dtype=np.float64)
+            allow_wall_push = (cat_l not in embedded_wall_cats) and (not bool(ex.get("amodal_completed", False)))
+            if allow_wall_push and walls:
+                vm = world_to_manhattan(verts_w, theta)
+                for w in walls:
+                    in_n = np.asarray(w.inward_n_m, dtype=np.float64)
+                    if float(np.linalg.norm(in_n)) < 0.5:
+                        continue
+                    in_n = in_n / float(np.linalg.norm(in_n))
+                    ab = w.b_m - w.a_m
+                    L = float(np.linalg.norm(ab))
+                    if L < 0.15:
+                        continue
+                    u = ab / L
+                    rel = (vm[:, :2] + shift_m_xy[None, :]) - w.a_m[None, :]
+                    t_vals = rel @ u
+                    if float(t_vals.max()) < -0.04 or float(t_vals.min()) > L + 0.04:
+                        continue
+                    d_vals = rel @ in_n
+                    min_d = float(d_vals.min())
+                    max_d = float(d_vals.max())
+                    # Only de-clip if object is genuinely on the room interior side and pokes into wall slab
+                    if max_d > 0.02 and (-max_wall_push_m - 0.04) <= min_d < wall_clearance_m:
+                        push = min(max_wall_push_m, wall_clearance_m - min_d)
+                        shift_m_xy += push * in_n
+
+            if abs(dz) <= 1e-4 and float(np.linalg.norm(shift_m_xy)) <= 1e-4:
+                continue
+
+            shift_w_xy = manhattan_to_world(
+                np.array([[shift_m_xy[0], shift_m_xy[1], 0.0]], dtype=np.float64), theta
+            )[0]
+            shift_w = np.array([shift_w_xy[0], shift_w_xy[1], dz], dtype=np.float64)
+            loaded.apply_translation(shift_w)
+            loaded.export(str(mp))
+            if ex.get("hd_uv_textured"):
+                try:
+                    compress_glb_images_to_jpeg(mp, quality=93)
+                except Exception:
+                    pass
+            c_old = obj.obb.center_array()
+            c_new = c_old + shift_w
+            obj.obb.center = (float(c_new[0]), float(c_new[1]), float(c_new[2]))
+            T_raw = ex.get("T_world_obj_m")
+            if isinstance(T_raw, list) and len(T_raw) == 4:
+                T_arr = np.asarray(T_raw, dtype=np.float64)
+                if T_arr.shape == (4, 4):
+                    T_arr[:3, 3] += shift_w
+                    obj.extra = dict(ex)
+                    obj.extra["T_world_obj_m"] = T_arr.tolist()
+            adjusted += 1
+        except Exception as exc:
+            print(f"[stage5] Warning: floor/wall grounding failed for {obj.instance_id}: {exc}", flush=True)
+
+    return adjusted
+
+
+@dataclass
+class ArchitecturalShell:
+    """Stage 1 architectural shell (SpatialLM 1.1 + Manhattan wall snapping).
+
+    Passed to Stage 3 (Qwen4 spatial layout reasoning) and Stage 4 (amodal reconstruction & wall
+    containment), then reused directly by Stage 5 final scene export with zero redundant inference.
+    """
+
+    theta: float
+    walls: list[VerifiedWall]
+    interior_poly: Polygon
+    z_floor: float
+    z_ceil: float
+    structures: list[StructurePlane]
+    arch_data: dict[str, Any]
+    obj_data: dict[str, Any]
+    scene_type: str = "indoor"
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Compact Manhattan-frame architectural summary for VLM spatial reasoning & Stage 4 priors."""
+        minx, miny, maxx, maxy = self.interior_poly.bounds
+        wall_rows: list[dict[str, Any]] = []
+        for w in self.walls:
+            is_h = abs(w.b_m[0] - w.a_m[0]) >= abs(w.b_m[1] - w.a_m[1])
+            length = float(np.linalg.norm(w.b_m - w.a_m))
+            wall_rows.append(
+                {
+                    "wall_id": w.wall_id,
+                    "orientation": "horizontal_X" if is_h else "vertical_Y",
+                    "a_xy_m": [round(float(w.a_m[0]), 3), round(float(w.a_m[1]), 3)],
+                    "b_xy_m": [round(float(w.b_m[0]), 3), round(float(w.b_m[1]), 3)],
+                    "length_m": round(length, 2),
+                    "inward_normal_xy": [round(float(w.inward_n_m[0]), 2), round(float(w.inward_n_m[1]), 2)],
+                    "opening_type": w.opening_type,
+                    "opening_width_m": round(float(w.opening_t1 - w.opening_t0), 2) if w.opening_type else 0.0,
+                }
+            )
+        return {
+            "scene_type": self.scene_type,
+            "manhattan_yaw_rad": round(float(self.theta), 5),
+            "manhattan_yaw_deg": round(math.degrees(self.theta), 2),
+            "room_area_m2": round(float(self.interior_poly.area), 2),
+            "room_bounds_xy_m": [round(float(minx), 3), round(float(maxx), 3), round(float(miny), 3), round(float(maxy), 3)],
+            "z_floor_m": round(float(self.z_floor), 3),
+            "z_ceil_m": round(float(self.z_ceil), 3),
+            "ceiling_height_m": round(float(self.z_ceil - self.z_floor), 3),
+            "walls": wall_rows,
+        }
+
+
+def extract_architectural_shell(
+    *,
     pts: np.ndarray,
     cols: np.ndarray,
     cam_xyz: np.ndarray,
-    out_dir: Path,
+    cache_dir: Path,
     spatiallm_dir: Path = Path("playground/Pretrained/SpatialLM1.1-Llama-1B"),
     scene_type: str = "indoor",
-    stage4_inputs_dir: Path | None = None,
-    source_video: Path | None = None,
-    preview_grid: Path | None = None,
-    fused_ply_path: Path | None = None,
-    extra_metadata: dict[str, Any] | None = None,
     force_spatiallm: bool = False,
+    fallback_objects: list[ObjectInstance] | None = None,
     progress_cb: Callable[[str, int, str], None] | None = None,
-) -> dict[str, Any]:
-    """Unified Stage 5 architectural shell + built-in fixtures + HD GLB + CAD blueprint runner.
-
-    Shared identically by ARKitScenes, TUM RGB-D, and smartphone video pipelines (ZERO TSDF mesh).
-    """
+    progress_pct: int = 18,
+) -> ArchitecturalShell:
+    """Stage 1: Extract verified orthogonal walls, floor, ceiling, doors & windows before Stage 2–4."""
+    import gc
+    import torch
     from scenedex.pipeline.spatiallm_runner import estimate_manhattan_yaw, run_spatiallm_inference
 
-    t0 = time.perf_counter()
-    out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    map_out_dir = out_dir / "scene_map"
-    map_out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Save / copy fused RGB-D point cloud for reference & Stage 5 reproducibility
-    ply_dst = out_dir / "room_rgbd_fused.ply"
-    if fused_ply_path is not None and fused_ply_path.is_file():
-        if fused_ply_path.resolve() != ply_dst.resolve():
-            shutil.copy2(fused_ply_path, ply_dst)
-    elif not ply_dst.is_file() and len(pts) > 0:
-        rgba = np.full((len(pts), 4), 255, dtype=np.uint8)
-        rgba[:, :3] = cols
-        trimesh.PointCloud(vertices=pts, colors=rgba).export(str(ply_dst))
-
-    if source_video is not None and source_video.is_file():
-        dst_vid = out_dir / "source_video.mp4"
-        if source_video.resolve() != dst_vid.resolve():
-            shutil.copy2(source_video, dst_vid)
-    if preview_grid is not None and preview_grid.is_file():
-        dst_prev = out_dir / "preview_grid.jpg"
-        if preview_grid.resolve() != dst_prev.resolve():
-            shutil.copy2(preview_grid, dst_prev)
-
-    stage4_map = SceneMap.load(stage4_map_dir)
+    cache_dir = Path(cache_dir).resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
     is_indoor = (scene_type or "indoor").strip().lower() == "indoor"
 
-    # 1. Architectural Shell: SpatialLM 1.1 for indoor rooms; clean Manhattan plinth for tabletop/retail
-    arch_cache = out_dir / "spatiallm_arch.json"
-    obj_cache = out_dir / "spatiallm_obj.json"
+    arch_cache = cache_dir / "spatiallm_arch.json"
+    obj_cache = cache_dir / "spatiallm_obj.json"
     arch_data: dict[str, Any] = {"walls": [], "doors": [], "windows": [], "manhattan_yaw_rad": 0.0}
     obj_data: dict[str, Any] = {"bboxes": []}
 
     if is_indoor and len(pts) >= 500 and spatiallm_dir.is_dir():
         if progress_cb:
-            progress_cb("stage5_spatiallm", 88, "Stage 5：SpatialLM 1.1 正在解析室内墙体、地板与门窗结构...")
+            progress_cb("stage1_shell", progress_pct, "Stage 1：SpatialLM 1.1 正在解析室内墙体、地板与门窗建筑骨架...")
         if not force_spatiallm and arch_cache.is_file():
             arch_data = json.loads(arch_cache.read_text(encoding="utf-8"))
             if obj_cache.is_file():
@@ -1914,7 +3514,7 @@ def run_stage5_pipeline(
                     if math.hypot(w["bx"] - w["ax"], w["by"] - w["ay"]) >= 0.25
                 ]
                 print(
-                    f"[stage5] SpatialLM arch attempt (type={attempt_type}, seed={attempt_seed}, T={attempt_temp}): "
+                    f"[stage5a] SpatialLM arch attempt (type={attempt_type}, seed={attempt_seed}, T={attempt_temp}): "
                     f"raw_walls={len(cand.walls)}, valid_walls={len(valid_w)}, doors={len(cand.doors)}, wins={len(cand.windows)}",
                     flush=True,
                 )
@@ -1952,6 +3552,9 @@ def run_stage5_pipeline(
             }
             arch_cache.write_text(json.dumps(arch_data, indent=2), encoding="utf-8")
             obj_cache.write_text(json.dumps(obj_data, indent=2), encoding="utf-8")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
     else:
         theta = estimate_manhattan_yaw(pts.astype(np.float32)) if len(pts) >= 500 else 0.0
 
@@ -1969,15 +3572,14 @@ def run_stage5_pipeline(
         )
         structures = build_structure_planes(walls, interior_poly, z_floor, z_ceil, theta)
     else:
-        # Clean support plinth without enclosure walls for tabletop / retail scans (ZERO TSDF!)
         walls = []
         if len(pts_m) >= 20:
             x0, y0 = np.percentile(pts_m[:, :2], 2.0, axis=0)
             x1, y1 = np.percentile(pts_m[:, :2], 98.0, axis=0)
             z_floor = float(np.percentile(pts_m[:, 2], 2.0))
             z_ceil = float(np.percentile(pts_m[:, 2], 98.0))
-        elif stage4_map.objects:
-            all_c = np.vstack([o.obb.corners() for o in stage4_map.objects])
+        elif fallback_objects:
+            all_c = np.vstack([o.obb.corners() for o in fallback_objects])
             all_cm = world_to_manhattan(all_c, theta)
             x0, y0, z_floor = [float(v) for v in all_cm.min(axis=0) - np.array([0.25, 0.25, 0.0])]
             x1, y1, z_ceil = [float(v) for v in all_cm.max(axis=0) + np.array([0.25, 0.25, 0.2])]
@@ -1996,6 +3598,123 @@ def run_stage5_pipeline(
             )
         ]
 
+    return ArchitecturalShell(
+        theta=float(theta),
+        walls=walls,
+        interior_poly=interior_poly,
+        z_floor=float(z_floor),
+        z_ceil=float(z_ceil),
+        structures=structures,
+        arch_data=arch_data,
+        obj_data=obj_data,
+        scene_type=scene_type,
+    )
+
+
+def run_stage5_pipeline(
+    *,
+    stage2_map_path: Path,
+    stage4_map_dir: Path,
+    pts: np.ndarray,
+    cols: np.ndarray,
+    cam_xyz: np.ndarray,
+    out_dir: Path,
+    spatiallm_dir: Path = Path("playground/Pretrained/SpatialLM1.1-Llama-1B"),
+    scene_type: str = "indoor",
+    stage4_inputs_dir: Path | None = None,
+    source_video: Path | None = None,
+    preview_grid: Path | None = None,
+    fused_ply_path: Path | None = None,
+    extra_metadata: dict[str, Any] | None = None,
+    spatiallm_tile_size_m: float = 28.0,
+    spatiallm_tile_overlap_m: float = 5.0,
+    force_spatiallm: bool = False,
+    precomputed_shell: ArchitecturalShell | None = None,
+    progress_cb: Callable[[str, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Unified Stage 5 architectural shell + built-in fixtures + HD GLB + CAD blueprint runner.
+
+    Shared identically by ARKitScenes, TUM RGB-D, and smartphone video pipelines (ZERO TSDF mesh).
+    When `precomputed_shell` from Stage 1 is provided, SpatialLM 1.1 inference is reused directly.
+    """
+    t0 = time.perf_counter()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    map_out_dir = out_dir / "scene_map"
+    map_out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Save / copy fused RGB-D point cloud for reference & Stage 5 reproducibility
+    ply_dst = out_dir / "room_rgbd_fused.ply"
+    if fused_ply_path is not None and fused_ply_path.is_file():
+        if fused_ply_path.resolve() != ply_dst.resolve():
+            shutil.copy2(fused_ply_path, ply_dst)
+    elif not ply_dst.is_file() and len(pts) > 0:
+        rgba = np.full((len(pts), 4), 255, dtype=np.uint8)
+        rgba[:, :3] = cols
+        trimesh.PointCloud(vertices=pts, colors=rgba).export(str(ply_dst))
+
+    if source_video is not None and source_video.is_file():
+        dst_vid = out_dir / "source_video.mp4"
+        if source_video.resolve() != dst_vid.resolve():
+            shutil.copy2(source_video, dst_vid)
+    if preview_grid is not None and preview_grid.is_file():
+        dst_prev = out_dir / "preview_grid.jpg"
+        if preview_grid.resolve() != dst_prev.resolve():
+            shutil.copy2(preview_grid, dst_prev)
+
+    stage4_map = SceneMap.load(stage4_map_dir)
+    is_indoor = (scene_type or "indoor").strip().lower() == "indoor"
+
+    # 1. Architectural Shell: reuse Stage 1 shell when provided, else run SpatialLM 1.1 here
+    if precomputed_shell is not None:
+        shell = precomputed_shell
+        # Persist SpatialLM caches into final out_dir for full reproducibility
+        if shell.arch_data and not (out_dir / "spatiallm_arch.json").is_file():
+            (out_dir / "spatiallm_arch.json").write_text(json.dumps(shell.arch_data, indent=2), encoding="utf-8")
+        if shell.obj_data and not (out_dir / "spatiallm_obj.json").is_file():
+            (out_dir / "spatiallm_obj.json").write_text(json.dumps(shell.obj_data, indent=2), encoding="utf-8")
+    else:
+        shell = extract_architectural_shell(
+            pts=pts,
+            cols=cols,
+            cam_xyz=cam_xyz,
+            cache_dir=out_dir,
+            spatiallm_dir=spatiallm_dir,
+            scene_type=scene_type,
+            force_spatiallm=force_spatiallm,
+            fallback_objects=stage4_map.objects,
+            progress_cb=progress_cb,
+            progress_pct=88,
+        )
+
+    theta = shell.theta
+    walls = shell.walls
+    interior_poly = shell.interior_poly
+    z_floor = shell.z_floor
+    z_ceil = shell.z_ceil
+    structures = shell.structures
+    obj_data = shell.obj_data
+    pts_m = world_to_manhattan(pts.astype(np.float64), theta) if len(pts) > 0 else np.zeros((0, 3), dtype=np.float64)
+
+    # 1b. Guard against misaligned outer walls cutting indoor furniture outside the room
+    if is_indoor and walls and stage4_map.objects:
+        walls, interior_poly, expanded_wall_ids = expand_walls_to_contain_objects(
+            walls,
+            interior_poly,
+            stage4_map.objects,
+            stage4_map_dir,
+            pts_m,
+            theta,
+            raw_windows=(shell.arch_data or {}).get("windows", []),
+        )
+        if expanded_wall_ids:
+            structures = build_structure_planes(walls, interior_poly, z_floor, z_ceil, theta)
+            print(
+                f"[stage5] Expanded outer wall(s) {expanded_wall_ids} to contain indoor furniture "
+                f"(room_area={interior_poly.area:.2f} m^2).",
+                flush=True,
+            )
+
     # 2. Copy Stage 4+3 verified SceneMap assets cleanly & recover Stage 5 architectural fixtures
     out_assets_dir = map_out_dir / "assets"
     out_assets_dir.mkdir(parents=True, exist_ok=True)
@@ -2003,10 +3722,17 @@ def run_stage5_pipeline(
         src_sub = stage4_map_dir / "assets" / sub_name
         dst_sub = out_assets_dir / sub_name
         if src_sub.is_dir():
+            if dst_sub.is_symlink():
+                dst_sub.unlink()
             dst_sub.mkdir(parents=True, exist_ok=True)
             for fp in src_sub.iterdir():
                 if fp.is_file():
-                    shutil.copy2(fp, dst_sub / fp.name)
+                    dst_fp = dst_sub / fp.name
+                    if dst_fp.is_symlink():
+                        dst_fp.unlink()
+                    if dst_fp.exists() and fp.resolve() == dst_fp.resolve():
+                        continue
+                    shutil.copy2(fp, dst_fp)
 
     recovered_fixtures: list[ObjectInstance] = []
     if is_indoor and walls and stage2_map_path.is_file():
@@ -2025,25 +3751,30 @@ def run_stage5_pipeline(
             struct_assets_dir,
             min_views=adapt_min_views,
             min_pts=adapt_min_pts,
+            stage4_qa_report=stage4_map_dir.parent / "qa_report.json",
+            spatiallm_bboxes=(obj_data or {}).get("bboxes") if isinstance(obj_data, dict) else None,
         )
 
-    # 3. Export self-contained HD multi-view real photos for Web Studio HD inspection
-    resolved_s4_inputs = stage4_inputs_dir or (stage4_map_dir.parent / "inputs")
-    hd_views_exported = export_portable_hd_object_views(
-        stage4_map.objects,
-        resolved_s4_inputs,
-        map_out_dir,
-        max_views_per_object=6,
-    )
-
-    # 4. Assemble unified Stage 5 SceneMap (mount wall-art cleanly proud of inner wall faces!)
+    # 3. Assemble unified Stage 5 SceneMap (mount wall-art proud & ground/de-clip floor-standing objects!)
     unified_map = stage4_map.model_copy(deep=True)
     if walls:
         n_mounted = _mount_wall_art_proud_of_walls(unified_map.objects, map_out_dir, walls, theta)
         if n_mounted > 0:
             print(f"[stage5] Mounted {n_mounted} wall-art objects cleanly proud of interior wall surfaces.", flush=True)
+        n_grounded = _ground_and_declip_objects_in_shell(unified_map.objects, map_out_dir, walls, z_floor, theta)
+        if n_grounded > 0:
+            print(f"[stage5] Grounded/de-clipped {n_grounded} floor-standing objects cleanly inside room shell.", flush=True)
     unified_map.objects = list(unified_map.objects) + recovered_fixtures
     unified_map.structures = structures
+
+    # 4. Export self-contained HD multi-view real photos for Web Studio HD inspection (Stage 4 + recovered Stage 5 desks/fixtures)
+    resolved_s4_inputs = stage4_inputs_dir or (stage4_map_dir.parent / "inputs")
+    hd_views_exported = export_portable_hd_object_views(
+        unified_map.objects,
+        resolved_s4_inputs,
+        map_out_dir,
+        max_views_per_object=6,
+    )
     unified_map.ground_lines = extract_ground_polylines(
         walls, interior_poly, unified_map.objects, z_floor, theta, cam_xyz=cam_xyz if len(cam_xyz) > 0 else None
     )

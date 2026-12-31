@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import html
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -14,11 +16,15 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from scenedex.pipeline.stage3_profiler import (
+    DEFAULT_QWEN4_MODEL_DIR,
+    DEFAULT_QWEN4_MODEL_NAME,
+    LocalQwen4Server,
     OpenAIVLMObjectProfiler,
     QwenVLObjectProfiler,
     apply_profile_update,
     build_object_visual_prompt_images,
     compute_spatial_neighbors,
+    discover_qwen4_vllm_bin,
     obb_world_wdh_cm,
 )
 from scenedex.schema import SceneMap
@@ -132,11 +138,13 @@ def render_stage3_catalog_and_sheets(
         if p.ocr_text:
             badges.append(f'<span class="badge ocr">OCR: {html.escape(" / ".join(p.ocr_text[:3]))}</span>')
 
+        short_id = f"#{iid.split('_')[1]}" if iid.startswith("obj_") and len(iid.split("_")) >= 2 and iid.split("_")[1].isdigit() else iid
+        display_id = f"{short_id} · {p.category}" if extra.get("category_overridden_from_sam3") else iid
         cards_html.append(f"""
-        <div class="card" data-cat="{html.escape(p.category.lower())}" data-search="{html.escape((iid + ' ' + p.fine_grained_name + ' ' + name_zh + ' ' + (p.brand or '') + ' ' + ' '.join(p.ocr_text) + ' ' + (p.material or '') + ' ' + (p.description or '')).lower())}">
-          <img src="thumbs/{iid}.jpg" alt="{html.escape(iid)}" />
+        <div class="card" data-cat="{html.escape(p.category.lower())}" data-search="{html.escape((short_id + ' ' + p.category + ' ' + p.fine_grained_name + ' ' + name_zh + ' ' + (p.brand or '') + ' ' + ' '.join(p.ocr_text) + ' ' + (p.material or '') + ' ' + (p.description or '')).lower())}">
+          <img src="thumbs/{iid}.jpg" alt="{html.escape(display_id)}" />
           <div class="body">
-            <div class="id-row"><span class="iid">{html.escape(iid)}</span><span class="iou">IoU {iou:.2f} · {size_str}</span></div>
+            <div class="id-row"><span class="iid" title="{html.escape(iid)}">{html.escape(display_id)}</span><span class="iou">IoU {iou:.2f} · {size_str}</span></div>
             <h3>{html.escape(p.fine_grained_name)}</h3>
             <div class="zh">{html.escape(name_zh)}</div>
             <div class="badges">{''.join(badges)}</div>
@@ -254,12 +262,12 @@ function filterCards() {{
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 3 multimodal fine-grained object profiling.")
     parser.add_argument("--stage4-dir", type=Path, default=Path("result/stage4_42446540"))
-    parser.add_argument("--model-dir", type=Path, default=Path("playground/Pretrained/Qwen3.5-9B"))
+    parser.add_argument("--model-dir", type=Path, default=DEFAULT_QWEN4_MODEL_DIR)
     parser.add_argument("--out-dir", type=Path, default=Path("result/stage4_42446540/stage3_profiles"))
-    parser.add_argument("--api-base", type=str, default="", help="Optional local OpenAI-compatible vLLM/SGLang API base URL (e.g. http://127.0.0.1:8123/v1).")
-    parser.add_argument("--api-model", type=str, default="", help="Model name served by --api-base.")
+    parser.add_argument("--api-base", type=str, default="", help="Optional standing local OpenAI-compatible vLLM/SGLang API base URL (auto-launched via .venv-qwen4 if omitted).")
+    parser.add_argument("--api-model", type=str, default=DEFAULT_QWEN4_MODEL_NAME, help="Model name served by --api-base.")
     parser.add_argument("--reasoning-effort", type=str, default="off", choices=["off", "low", "high", "xhigh"])
-    parser.add_argument("--workers", type=int, default=1, help="Concurrent HTTP workers when using --api-base.")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent HTTP workers against Qwen4 vLLM API.")
     parser.add_argument("--device-map", type=str, default="", help="Optional HF device_map (e.g. 'auto' for large models).")
     parser.add_argument("--shard-idx", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
@@ -316,62 +324,85 @@ def main() -> None:
         return
 
     t0 = time.perf_counter()
-    if args.api_base:
-        model_tag = args.api_model or args.model_dir.name
-        profiler: OpenAIVLMObjectProfiler | QwenVLObjectProfiler = OpenAIVLMObjectProfiler(
-            args.api_base,
-            model_tag,
-            reasoning_effort=args.reasoning_effort,
+    use_vllm_api = bool(
+        args.api_base
+        or os.environ.get("SCENEDEX_VLM_API_BASE", "").strip()
+        or discover_qwen4_vllm_bin() is not None
+    )
+    server_ctx = (
+        LocalQwen4Server(
+            api_base=args.api_base,
+            api_model=args.api_model,
+            model_dir=args.model_dir,
+            log_path=args.out_dir / "qwen4_vllm.log",
         )
-        print(f"[stage3 api] Connected to {args.api_base} model={model_tag} workers={args.workers}", flush=True)
-    else:
-        profiler = QwenVLObjectProfiler(
-            args.model_dir,
-            device="cuda",
-            device_map=args.device_map or None,
-        )
-        model_tag = args.model_dir.name
-        print(f"[stage3 shard {args.shard_idx}] Loaded {model_tag} in {time.perf_counter() - t0:.1f}s.", flush=True)
+        if use_vllm_api
+        else nullcontext(("", ""))
+    )
 
-    in_root = args.stage4_dir / "inputs"
+    with server_ctx as (resolved_api_base, resolved_model_name):
+        if use_vllm_api:
+            model_tag = resolved_model_name or args.api_model or DEFAULT_QWEN4_MODEL_NAME
+            profiler: OpenAIVLMObjectProfiler | QwenVLObjectProfiler = OpenAIVLMObjectProfiler(
+                resolved_api_base,
+                model_tag,
+                reasoning_effort=args.reasoning_effort,
+            )
+            print(
+                f"[stage3 api] Connected to {resolved_api_base} model={model_tag} workers={args.workers}",
+                flush=True,
+            )
+        else:
+            profiler = QwenVLObjectProfiler(
+                args.model_dir,
+                device="cuda",
+                device_map=args.device_map or None,
+            )
+            model_tag = args.model_dir.name
+            print(
+                f"[stage3 shard {args.shard_idx}] Loaded {model_tag} in {time.perf_counter() - t0:.1f}s.",
+                flush=True,
+            )
 
-    def _run_one(idx: int, obj) -> None:
-        t1 = time.perf_counter()
-        bundle_p = in_root / obj.instance_id / "views_bundle.json"
-        imgs = build_object_visual_prompt_images(bundle_p, max_crops=2)
-        hints = compute_spatial_neighbors(scene_map, obj)
-        parsed, raw_out = profiler.profile_object(obj, imgs, hints)
-        out_p = per_obj_dir / f"{obj.instance_id}.json"
-        out_p.write_text(
-            json.dumps(
-                {
-                    "instance_id": obj.instance_id,
-                    "model": model_tag,
-                    "spatial_hints": hints,
-                    "parsed": parsed,
-                    "raw_output": raw_out,
-                    "elapsed_s": round(time.perf_counter() - t1, 2),
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        print(
-            f"[stage3 shard {args.shard_idx}] ({idx+1}/{len(todo)}) {obj.instance_id}: "
-            f"'{parsed.get('fine_grained_name', '?')}' / '{parsed.get('name_zh', '?')}' | "
-            f"brand={parsed.get('brand')} ocr={parsed.get('ocr_text')} ({time.perf_counter() - t1:.1f}s)",
-            flush=True,
-        )
+        in_root = args.stage4_dir / "inputs"
 
-    if args.api_base and args.workers > 1:
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futs = [pool.submit(_run_one, k, obj) for k, obj in enumerate(todo)]
-            for fut in as_completed(futs):
-                fut.result()
-    else:
-        for k, obj in enumerate(todo):
-            _run_one(k, obj)
+        def _run_one(idx: int, obj) -> None:
+            t1 = time.perf_counter()
+            bundle_p = in_root / obj.instance_id / "views_bundle.json"
+            imgs = build_object_visual_prompt_images(bundle_p, max_crops=2)
+            hints = compute_spatial_neighbors(scene_map, obj)
+            parsed, raw_out = profiler.profile_object(obj, imgs, hints)
+            out_p = per_obj_dir / f"{obj.instance_id}.json"
+            out_p.write_text(
+                json.dumps(
+                    {
+                        "instance_id": obj.instance_id,
+                        "model": model_tag,
+                        "spatial_hints": hints,
+                        "parsed": parsed,
+                        "raw_output": raw_out,
+                        "elapsed_s": round(time.perf_counter() - t1, 2),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            print(
+                f"[stage3 shard {args.shard_idx}] ({idx+1}/{len(todo)}) {obj.instance_id}: "
+                f"'{parsed.get('fine_grained_name', '?')}' / '{parsed.get('name_zh', '?')}' | "
+                f"brand={parsed.get('brand')} ocr={parsed.get('ocr_text')} ({time.perf_counter() - t1:.1f}s)",
+                flush=True,
+            )
+
+        if use_vllm_api and args.workers > 1:
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futs = [pool.submit(_run_one, k, obj) for k, obj in enumerate(todo)]
+                for fut in as_completed(futs):
+                    fut.result()
+        else:
+            for k, obj in enumerate(todo):
+                _run_one(k, obj)
 
 
 if __name__ == "__main__":

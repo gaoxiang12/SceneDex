@@ -270,24 +270,87 @@ def install_spatiallm_shims(repo_dir: str | Path = "playground/repos/SpatialLM")
 def fuse_dataset_pointcloud(
     dataset: BaseRGBDDataset,
     *,
-    num_keyframes: int = 160,
+    num_keyframes: int | None = None,
+    keyframe_min_trans_m: float = 0.08,
+    keyframe_min_rot_deg: float = 6.0,
     voxel_size_m: float = 0.02,
     depth_min_m: float = 0.20,
     depth_max_m: float = 5.5,
     min_confidence: int = 2,
     pixel_stride: int = 2,
+    chunk_frames: int = 40,
     out_ply: str | Path | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fuse posed RGB-D frames from ANY `BaseRGBDDataset` into a voxel-averaged Z-up point cloud."""
+    """Fuse posed RGB-D frames from ANY `BaseRGBDDataset` into a voxel-averaged Z-up point cloud.
+
+    Uses chunked streaming voxel accumulation with adaptive motion-based keyframe selection (no
+    hardcoded frame cap) so arbitrarily long whole-floor scans (1000+ frames) cover 100% of the
+    trajectory without blowing up RAM.
+    """
     total = len(dataset)
     if total == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
-    indices = np.linspace(0, total - 1, min(num_keyframes, total), dtype=int)
+    if num_keyframes is not None and num_keyframes > 0 and num_keyframes < total:
+        indices = np.linspace(0, total - 1, int(num_keyframes), dtype=int)
+    elif total > 240 and hasattr(dataset, "select_keyframe_indices"):
+        kf_idx = dataset.select_keyframe_indices(
+            min_translation_m=keyframe_min_trans_m,
+            min_rotation_deg=keyframe_min_rot_deg,
+        )
+        indices = np.asarray(kf_idx if kf_idx else np.arange(total), dtype=int)
+    else:
+        indices = np.arange(total, dtype=int)
     conf_dir = Path(dataset.scene_dir) / "confidence"
     use_conf_dir = min_confidence > 0 and conf_dir.is_dir()
 
-    all_pts: list[np.ndarray] = []
-    all_cols: list[np.ndarray] = []
+    # Signed 20-bit voxel packing offset (+524288 -> covers +/- 10,485 m per axis at 2cm!)
+    v_bias = np.int64(1 << 19)
+
+    def _pack_voxels(pts_arr: np.ndarray) -> np.ndarray:
+        q = np.floor(pts_arr / float(voxel_size_m)).astype(np.int64) + v_bias
+        q = np.clip(q, 0, (1 << 20) - 1)
+        return (q[:, 0] << 40) | (q[:, 1] << 20) | q[:, 2]
+
+    acc_keys: np.ndarray | None = None
+    acc_pts: np.ndarray | None = None
+    acc_cols: np.ndarray | None = None
+    acc_cnts: np.ndarray | None = None
+
+    def _merge_chunk(chunk_pts_list: list[np.ndarray], chunk_cols_list: list[np.ndarray]) -> None:
+        nonlocal acc_keys, acc_pts, acc_cols, acc_cnts
+        if not chunk_pts_list:
+            return
+        p_cat = np.concatenate(chunk_pts_list, axis=0)
+        c_cat = np.concatenate(chunk_cols_list, axis=0)
+        k_cat = _pack_voxels(p_cat)
+        order = np.argsort(k_cat)
+        k_s = k_cat[order]
+        p_s = p_cat[order].astype(np.float64)
+        c_s = c_cat[order].astype(np.float64)
+        u_k, idx_start, u_cnt = np.unique(k_s, return_index=True, return_counts=True)
+        u_p = np.add.reduceat(p_s, idx_start, axis=0)
+        u_c = np.add.reduceat(c_s, idx_start, axis=0)
+        u_cnt = u_cnt.astype(np.int32)
+
+        if acc_keys is None:
+            acc_keys, acc_pts, acc_cols, acc_cnts = u_k, u_p, u_c, u_cnt
+        else:
+            all_k = np.concatenate([acc_keys, u_k], axis=0)
+            all_p = np.concatenate([acc_pts, u_p], axis=0)
+            all_c = np.concatenate([acc_cols, u_c], axis=0)
+            all_n = np.concatenate([acc_cnts, u_cnt], axis=0)
+            m_ord = np.argsort(all_k)
+            all_k = all_k[m_ord]
+            all_p = all_p[m_ord]
+            all_c = all_c[m_ord]
+            all_n = all_n[m_ord]
+            acc_keys, m_start = np.unique(all_k, return_index=True)
+            acc_pts = np.add.reduceat(all_p, m_start, axis=0)
+            acc_cols = np.add.reduceat(all_c, m_start, axis=0)
+            acc_cnts = np.add.reduceat(all_n, m_start, axis=0)
+
+    batch_pts: list[np.ndarray] = []
+    batch_cols: list[np.ndarray] = []
 
     for idx in indices:
         frame = dataset[int(idx)]
@@ -333,34 +396,27 @@ def fuse_dataset_pointcloud(
         t_cw = frame.pose_c2w[:3, 3].astype(np.float32)
         pts_w = pts_c @ R_cw.T + t_cw[None, :]
         cols = rgb_d[ys, xs].astype(np.float32)
-        all_pts.append(pts_w)
-        all_cols.append(cols)
+        batch_pts.append(pts_w)
+        batch_cols.append(cols)
+        if len(batch_pts) >= max(1, int(chunk_frames)):
+            _merge_chunk(batch_pts, batch_cols)
+            batch_pts.clear()
+            batch_cols.clear()
 
-    if not all_pts:
+    _merge_chunk(batch_pts, batch_cols)
+    batch_pts.clear()
+    batch_cols.clear()
+
+    if acc_keys is None or acc_pts is None or acc_cols is None or acc_cnts is None or len(acc_keys) == 0:
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
 
-    pts_cat = np.concatenate(all_pts, axis=0)
-    cols_cat = np.concatenate(all_cols, axis=0)
-
-    # Voxel-grid average + outlier filter (require >= 2 observations per voxel when dense)
-    q = np.floor(pts_cat / voxel_size_m).astype(np.int64)
-    q_shift = q - q.min(axis=0, keepdims=True)
-    keys = (q_shift[:, 0] << 40) | (q_shift[:, 1] << 20) | q_shift[:, 2]
-    order = np.argsort(keys)
-    keys_s = keys[order]
-    pts_s = pts_cat[order]
-    cols_s = cols_cat[order]
-    _, idx_start, counts = np.unique(keys_s, return_index=True, return_counts=True)
-
-    keep = counts >= 2
+    keep = acc_cnts >= 2
     if int(keep.sum()) < 500:
-        keep = counts >= 1
-    cnt_keep = counts[keep].astype(np.float32)[:, None]
+        keep = acc_cnts >= 1
+    cnt_keep = acc_cnts[keep].astype(np.float64)[:, None]
 
-    pts_sum = np.add.reduceat(pts_s, idx_start, axis=0)[keep]
-    cols_sum = np.add.reduceat(cols_s, idx_start, axis=0)[keep]
-    pts_out = (pts_sum / cnt_keep).astype(np.float32)
-    cols_out = np.clip(np.round(cols_sum / cnt_keep), 0, 255).astype(np.uint8)
+    pts_out = (acc_pts[keep] / cnt_keep).astype(np.float32)
+    cols_out = np.clip(np.round(acc_cols[keep] / cnt_keep), 0, 255).astype(np.uint8)
 
     if out_ply is not None:
         out_p = Path(out_ply)
@@ -376,7 +432,7 @@ def fuse_dataset_pointcloud(
 def fuse_rgbd_room_pointcloud(
     scene_dir: str | Path,
     *,
-    num_keyframes: int = 160,
+    num_keyframes: int | None = None,
     voxel_size_m: float = 0.02,
     depth_min_m: float = 0.25,
     depth_max_m: float = 4.5,
@@ -465,15 +521,242 @@ class SpatialLMResult:
     world_language: str
 
 
-def run_spatiallm_inference(
-    points_xyz: np.ndarray,
-    colors_rgb_u8: np.ndarray,
+def plan_spatial_tiles(
+    pts_rot: np.ndarray,
     *,
-    model_dir: str | Path = "playground/Pretrained/SpatialLM1.1-Llama-1B",
-    repo_dir: str | Path = "playground/repos/SpatialLM",
+    tile_size_m: float = 20.0,
+    overlap_m: float = 5.0,
+    min_tile_points: int = 1200,
+) -> list[tuple[float, float, float, float]]:
+    """Partition Manhattan-aligned XY coordinates into overlapping `< 32m` tiles for SpatialLM 1.1.
+
+    Returns `[(x0, x1, y0, y1), ...]` skipping empty regions. When the entire scene fits inside
+    `tile_size_m + 2.0` meters, returns a single full-scene tile (fast path).
+    """
+    if len(pts_rot) == 0:
+        return []
+    xy = pts_rot[:, :2]
+    x_min, y_min = float(xy[:, 0].min()), float(xy[:, 1].min())
+    x_max, y_max = float(xy[:, 0].max()), float(xy[:, 1].max())
+    span_x = x_max - x_min
+    span_y = y_max - y_min
+    t_sz = min(28.0, max(10.0, float(tile_size_m)))
+    ov = max(2.0, min(float(overlap_m), 0.45 * t_sz))
+    if max(span_x, span_y) <= t_sz + 2.0:
+        return [(x_min - 0.1, x_max + 0.1, y_min - 0.1, y_max + 0.1)]
+
+    def _axis_windows(lo: float, hi: float) -> list[tuple[float, float]]:
+        if hi - lo <= t_sz:
+            return [(lo - 0.1, hi + 0.1)]
+        stride = max(2.0, t_sz - ov)
+        wins: list[tuple[float, float]] = []
+        cur = lo
+        while cur < hi:
+            end = cur + t_sz
+            if end >= hi:
+                w = (max(lo, hi - t_sz) - 0.1, hi + 0.1)
+                if not wins or abs(wins[-1][0] - w[0]) > 0.5:
+                    wins.append(w)
+                break
+            wins.append((cur - 0.1, end + 0.1))
+            cur += stride
+        return wins
+
+    xs = _axis_windows(x_min, x_max)
+    ys = _axis_windows(y_min, y_max)
+    tiles: list[tuple[float, float, float, float]] = []
+    for tx0, tx1 in xs:
+        mx = (xy[:, 0] >= tx0) & (xy[:, 0] <= tx1)
+        if int(mx.sum()) < min_tile_points:
+            continue
+        for ty0, ty1 in ys:
+            cnt = int(np.sum(mx & (xy[:, 1] >= ty0) & (xy[:, 1] <= ty1)))
+            if cnt >= min_tile_points:
+                tiles.append((tx0, tx1, ty0, ty1))
+    if not tiles:
+        return [(x_min - 0.1, x_max + 0.1, y_min - 0.1, y_max + 0.1)]
+    return tiles
+
+
+def merge_tiled_spatiallm_results(
+    tile_results: list[SpatialLMResult],
+    theta: float,
+    *,
+    wall_perp_tol: float = 0.30,
+    wall_gap_tol: float = 0.45,
+    opening_dist_tol: float = 0.55,
+    bbox_dist_tol: float = 0.45,
+) -> SpatialLMResult:
+    """Merge overlapping SpatialLM tile predictions into one globally consistent whole-floor layout."""
+    if not tile_results:
+        return SpatialLMResult([], [], [], [], theta, "", "")
+    if len(tile_results) == 1:
+        return tile_results[0]
+
+    # 1. Merge collinear H/V walls in Manhattan XY frame
+    # Store each wall as [orient, perp_pos, t0, t1, z_base, height, thickness, weight_len]
+    segs: list[dict[str, Any]] = []
+    for tr in tile_results:
+        for w in tr.walls:
+            a_m = _rotate_xy(np.array([[w["ax"], w["ay"], w["az"]]], dtype=np.float64), -theta)[0]
+            b_m = _rotate_xy(np.array([[w["bx"], w["by"], w["bz"]]], dtype=np.float64), -theta)[0]
+            dx, dy = abs(b_m[0] - a_m[0]), abs(b_m[1] - a_m[1])
+            L = math.hypot(dx, dy)
+            if L < 0.25:
+                continue
+            if dx >= dy:
+                orient = "H"
+                perp = 0.5 * (a_m[1] + b_m[1])
+                t0, t1 = min(a_m[0], b_m[0]), max(a_m[0], b_m[0])
+            else:
+                orient = "V"
+                perp = 0.5 * (a_m[0] + b_m[0])
+                t0, t1 = min(a_m[1], b_m[1]), max(a_m[1], b_m[1])
+            segs.append(
+                {
+                    "orient": orient,
+                    "perp": perp,
+                    "t0": t0,
+                    "t1": t1,
+                    "az": float(min(w["az"], w["bz"])),
+                    "height": float(w.get("height", 2.5)),
+                    "thickness": float(w.get("thickness", 0.12)),
+                    "w_len": L,
+                }
+            )
+
+    # Iterative collinear interval union
+    merged_segs: list[dict[str, Any]] = []
+    for orient in ("H", "V"):
+        grp = [s for s in segs if s["orient"] == orient]
+        grp.sort(key=lambda s: (s["perp"], s["t0"]))
+        changed = True
+        while changed:
+            changed = False
+            out_g: list[dict[str, Any]] = []
+            used = [False] * len(grp)
+            for i in range(len(grp)):
+                if used[i]:
+                    continue
+                cur = dict(grp[i])
+                used[i] = True
+                for j in range(i + 1, len(grp)):
+                    if used[j]:
+                        continue
+                    nxt = grp[j]
+                    if abs(cur["perp"] - nxt["perp"]) <= wall_perp_tol:
+                        if nxt["t0"] <= cur["t1"] + wall_gap_tol and cur["t0"] <= nxt["t1"] + wall_gap_tol:
+                            wt = cur["w_len"] + nxt["w_len"]
+                            cur["perp"] = (cur["perp"] * cur["w_len"] + nxt["perp"] * nxt["w_len"]) / max(wt, 1e-6)
+                            cur["t0"] = min(cur["t0"], nxt["t0"])
+                            cur["t1"] = max(cur["t1"], nxt["t1"])
+                            cur["az"] = min(cur["az"], nxt["az"])
+                            cur["height"] = max(cur["height"], nxt["height"])
+                            cur["thickness"] = 0.5 * (cur["thickness"] + nxt["thickness"])
+                            cur["w_len"] = cur["t1"] - cur["t0"]
+                            used[j] = True
+                            changed = True
+                out_g.append(cur)
+            grp = out_g
+        merged_segs.extend(grp)
+
+    merged_walls: list[dict[str, Any]] = []
+    for wid, s in enumerate(merged_segs):
+        if s["orient"] == "H":
+            am = np.array([[s["t0"], s["perp"], s["az"]]], dtype=np.float64)
+            bm = np.array([[s["t1"], s["perp"], s["az"]]], dtype=np.float64)
+        else:
+            am = np.array([[s["perp"], s["t0"], s["az"]]], dtype=np.float64)
+            bm = np.array([[s["perp"], s["t1"], s["az"]]], dtype=np.float64)
+        aw = _rotate_xy(am, theta)[0]
+        bw = _rotate_xy(bm, theta)[0]
+        merged_walls.append(
+            {
+                "id": wid,
+                "ax": float(aw[0]),
+                "ay": float(aw[1]),
+                "az": float(aw[2]),
+                "bx": float(bw[0]),
+                "by": float(bw[1]),
+                "bz": float(bw[2]),
+                "height": float(s["height"]),
+                "thickness": float(s["thickness"]),
+            }
+        )
+
+    def _nearest_wall_id(pos_w: list[float]) -> int:
+        if not merged_walls:
+            return 0
+        pm = _rotate_xy(np.array([[pos_w[0], pos_w[1], pos_w[2]]], dtype=np.float64), -theta)[0]
+        best_id, best_d = 0, float("inf")
+        for wid, s in enumerate(merged_segs):
+            if s["orient"] == "H":
+                dp = abs(pm[1] - s["perp"])
+                dt = max(0.0, s["t0"] - pm[0], pm[0] - s["t1"])
+            else:
+                dp = abs(pm[0] - s["perp"])
+                dt = max(0.0, s["t0"] - pm[1], pm[1] - s["t1"])
+            d = math.hypot(dp, dt)
+            if d < best_d:
+                best_d = d
+                best_id = wid
+        return best_id
+
+    def _dedup_openings(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        kept: list[dict[str, Any]] = []
+        for it in items:
+            p = np.asarray(it["position"], dtype=np.float64)
+            if any(float(np.linalg.norm(p - np.asarray(k["position"], dtype=np.float64))) <= opening_dist_tol for k in kept):
+                continue
+            rec = dict(it)
+            rec["id"] = len(kept)
+            rec["wall_id"] = _nearest_wall_id(it["position"])
+            kept.append(rec)
+        return kept
+
+    all_doors = [d for tr in tile_results for d in tr.doors]
+    all_windows = [w for tr in tile_results for w in tr.windows]
+    merged_doors = _dedup_openings(all_doors)
+    merged_windows = _dedup_openings(all_windows)
+
+    merged_bboxes: list[dict[str, Any]] = []
+    for tr in tile_results:
+        for b in tr.bboxes:
+            p = np.asarray(b["position"], dtype=np.float64)
+            cls = str(b.get("class_name", "")).strip().lower()
+            if any(
+                str(k.get("class_name", "")).strip().lower() == cls
+                and float(np.linalg.norm(p - np.asarray(k["position"], dtype=np.float64))) <= bbox_dist_tol
+                for k in merged_bboxes
+            ):
+                continue
+            rec = dict(b)
+            rec["id"] = len(merged_bboxes)
+            merged_bboxes.append(rec)
+
+    world_lang = "\n".join(tr.world_language for tr in tile_results if tr.world_language)
+    raw_lang = "\n---\n".join(tr.raw_language for tr in tile_results if tr.raw_language)
+    return SpatialLMResult(
+        walls=merged_walls,
+        doors=merged_doors,
+        windows=merged_windows,
+        bboxes=merged_bboxes,
+        manhattan_yaw_rad=theta,
+        raw_language=raw_lang,
+        world_language=world_lang,
+    )
+
+
+def _run_spatiallm_loaded_single(
+    model,
+    tokenizer,
+    code_template: str,
+    pts_rot: np.ndarray,
+    colors_rgb_u8: np.ndarray,
+    theta: float,
+    *,
     detect_type: str = "all",
     categories: list[str] | None = None,
-    manhattan_yaw_rad: float | None = None,
     device: str = "cuda",
     seed: int = 42,
     temperature: float = 0.6,
@@ -481,32 +764,15 @@ def run_spatiallm_inference(
     top_k: int = 10,
     max_new_tokens: int = 4096,
 ) -> SpatialLMResult:
-    """Run SpatialLM1.1-Llama-1B in Manhattan-aligned frame and transform results back to world Z-up."""
-    install_spatiallm_shims(repo_dir)
-
-    from transformers import AutoModelForCausalLM, AutoTokenizer, LlamaForCausalLM, set_seed
+    """Execute one SpatialLM1.1 forward+decode pass using an already-loaded model & Manhattan-rotated points."""
+    from transformers import set_seed
     from spatiallm import Layout
-    import spatiallm.model.spatiallm_llama  # noqa: F401 - registers spatiallm_llama
     from spatiallm.pcd.transform import Compose
 
-    theta = estimate_manhattan_yaw(points_xyz) if manhattan_yaw_rad is None else float(manhattan_yaw_rad)
-    pts_rot = _rotate_xy(points_xyz.astype(np.float32), -theta)
     min_extent = np.min(pts_rot, axis=0)
-
-    model_path = str(Path(model_dir).resolve())
-    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        local_files_only=True,
-        dtype=torch.bfloat16,
-    ).to(device)
-    model.set_point_backbone_dtype(torch.float32)
-    model.eval()
-
     num_bins = int(model.config.point_config["num_bins"])
     grid_size = Layout.get_grid_size(num_bins)
 
-    # Exact SpatialLM preprocessing
     transform = Compose(
         [
             dict(type="PositiveShift"),
@@ -526,8 +792,6 @@ def run_spatiallm_inference(
     pc_arr = np.concatenate([pc_dict["grid_coord"], pc_dict["coord"], pc_dict["color"]], axis=1)
     pc_tensor = torch.as_tensor(pc_arr, dtype=torch.float32, device=device)
 
-    template_path = Path(repo_dir) / "code_template.txt"
-    code_template = template_path.read_text(encoding="utf-8")
     prompt_map = {
         "all": "Detect walls, doors, windows, boxes.",
         "arch": "Detect walls, doors, windows.",
@@ -548,10 +812,9 @@ def run_spatiallm_inference(
         input_ids = input_ids.input_ids
     input_ids = input_ids.to(device)
 
-    # Pre-splice Sonata point embeddings into Llama inputs_embeds and decode with standard DynamicCache
     with torch.inference_mode():
-        text_embeds = model.model.embed_tokens(input_ids)  # (1, L, H)
-        point_feats = model.forward_point_cloud(pc_tensor, device, text_embeds.dtype).squeeze(0)  # (P, H)
+        text_embeds = model.model.embed_tokens(input_ids)
+        point_feats = model.forward_point_cloud(pc_tensor, device, text_embeds.dtype).squeeze(0)
         p_start = int(torch.where(input_ids[0] == model.config.point_start_token_id)[0][0].item())
         p_end = int(torch.where(input_ids[0] == model.config.point_end_token_id)[0][0].item())
         fused_embeds = torch.cat(
@@ -656,4 +919,128 @@ def run_spatiallm_inference(
         manhattan_yaw_rad=theta,
         raw_language=raw_text,
         world_language=world_text,
+    )
+
+
+def run_spatiallm_tiled_inference(
+    points_xyz: np.ndarray,
+    colors_rgb_u8: np.ndarray,
+    *,
+    model_dir: str | Path = "playground/Pretrained/SpatialLM1.1-Llama-1B",
+    repo_dir: str | Path = "playground/repos/SpatialLM",
+    detect_type: str = "all",
+    categories: list[str] | None = None,
+    manhattan_yaw_rad: float | None = None,
+    tile_size_m: float = 20.0,
+    overlap_m: float = 5.0,
+    min_tile_points: int = 1200,
+    device: str = "cuda",
+    seed: int = 42,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 10,
+    max_new_tokens: int = 4096,
+) -> SpatialLMResult:
+    """Run SpatialLM1.1 across arbitrarily large floors (>32m) via overlapping Manhattan tiles.
+
+    Loads SpatialLM ONCE on GPU, runs each populated `< 20m` tile safely within SpatialLM's
+    native 32m coordinate box, and merges walls/doors/windows/bboxes seamlessly across tile borders.
+    """
+    install_spatiallm_shims(repo_dir)
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import spatiallm.model.spatiallm_llama  # noqa: F401 - registers spatiallm_llama
+
+    theta = estimate_manhattan_yaw(points_xyz) if manhattan_yaw_rad is None else float(manhattan_yaw_rad)
+    pts_rot = _rotate_xy(points_xyz.astype(np.float32), -theta)
+    tiles = plan_spatial_tiles(pts_rot, tile_size_m=tile_size_m, overlap_m=overlap_m, min_tile_points=min_tile_points)
+
+    model_path = str(Path(model_dir).resolve())
+    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        local_files_only=True,
+        dtype=torch.bfloat16,
+    ).to(device)
+    model.set_point_backbone_dtype(torch.float32)
+    model.eval()
+    code_template = (Path(repo_dir) / "code_template.txt").read_text(encoding="utf-8")
+
+    tile_results: list[SpatialLMResult] = []
+    try:
+        for t_idx, (tx0, tx1, ty0, ty1) in enumerate(tiles):
+            mask = (
+                (pts_rot[:, 0] >= tx0) & (pts_rot[:, 0] <= tx1)
+                & (pts_rot[:, 1] >= ty0) & (pts_rot[:, 1] <= ty1)
+            )
+            sub_pts = pts_rot[mask]
+            sub_cols = colors_rgb_u8[mask]
+            if len(sub_pts) < min_tile_points and len(tiles) > 1:
+                continue
+            res_t = _run_spatiallm_loaded_single(
+                model,
+                tokenizer,
+                code_template,
+                sub_pts,
+                sub_cols,
+                theta,
+                detect_type=detect_type,
+                categories=categories,
+                device=device,
+                seed=seed + t_idx,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                max_new_tokens=max_new_tokens,
+            )
+            tile_results.append(res_t)
+            if len(tiles) > 1:
+                print(
+                    f"[spatiallm/tiled] Tile {t_idx + 1}/{len(tiles)} "
+                    f"([{tx0:.1f},{tx1:.1f}]x[{ty0:.1f},{ty1:.1f}], {len(sub_pts)} pts): "
+                    f"walls={len(res_t.walls)}, doors={len(res_t.doors)}, wins={len(res_t.windows)}, boxes={len(res_t.bboxes)}",
+                    flush=True,
+                )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        del model, tokenizer
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    return merge_tiled_spatiallm_results(tile_results, theta)
+
+
+def run_spatiallm_inference(
+    points_xyz: np.ndarray,
+    colors_rgb_u8: np.ndarray,
+    *,
+    model_dir: str | Path = "playground/Pretrained/SpatialLM1.1-Llama-1B",
+    repo_dir: str | Path = "playground/repos/SpatialLM",
+    detect_type: str = "all",
+    categories: list[str] | None = None,
+    manhattan_yaw_rad: float | None = None,
+    device: str = "cuda",
+    seed: int = 42,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
+    top_k: int = 10,
+    max_new_tokens: int = 4096,
+) -> SpatialLMResult:
+    """Run SpatialLM1.1-Llama-1B in Manhattan-aligned frame and transform results back to world Z-up."""
+    return run_spatiallm_tiled_inference(
+        points_xyz,
+        colors_rgb_u8,
+        model_dir=model_dir,
+        repo_dir=repo_dir,
+        detect_type=detect_type,
+        categories=categories,
+        manhattan_yaw_rad=manhattan_yaw_rad,
+        tile_size_m=28.0,
+        overlap_m=5.0,
+        device=device,
+        seed=seed,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        max_new_tokens=max_new_tokens,
     )

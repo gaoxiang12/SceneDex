@@ -215,4 +215,118 @@ def test_tilted_flat_plane_artifact_detected() -> None:
     assert not bad_box
 
 
+def test_open_plan_floor_recovery_along_walked_trajectory() -> None:
+    """When SpatialLM only closes an unvisited side booth while the walked corridor is open,
+    Stage 5 must recover the full observed floor along the trajectory and keep supported walls."""
+    from shapely.geometry import Point as ShpPoint
+    from scenedex.pipeline.stage5_structure import _snap_walls_orthogonal_manhattan
+
+    # Small closed booth at X in [7, 9], Y in [0, 2] (4 m²), plus open 10m corridor walls at Y=0 and Y=3
+    raw_walls = [
+        {"id": 0, "ax": 7.0, "ay": 0.0, "bx": 9.0, "by": 0.0, "height": 2.6},
+        {"id": 1, "ax": 9.0, "ay": 0.0, "bx": 9.0, "by": 2.0, "height": 2.6},
+        {"id": 2, "ax": 9.0, "ay": 2.0, "bx": 7.0, "by": 2.0, "height": 2.6},
+        {"id": 3, "ax": 7.0, "ay": 2.0, "bx": 7.0, "by": 0.0, "height": 2.6},
+        {"id": 4, "ax": -3.0, "ay": 3.0, "bx": 7.0, "by": 3.0, "height": 2.6},
+        {"id": 5, "ax": -3.0, "ay": 0.0, "bx": 6.5, "by": 0.0, "height": 2.6},
+    ]
+    rng = np.random.default_rng(11)
+    floor_pts = np.column_stack([rng.uniform(-2.8, 6.8, 3000), rng.uniform(0.1, 2.9, 3000), np.zeros(3000)])
+    north_wall = np.column_stack([rng.uniform(-2.8, 6.8, 1200), np.full(1200, 3.0), rng.uniform(0.2, 2.4, 1200)])
+    south_wall = np.column_stack([rng.uniform(-2.8, 6.4, 1200), np.zeros(1200), rng.uniform(0.2, 2.4, 1200)])
+    pts_m = np.vstack([floor_pts, north_wall, south_wall])
+    cams = np.column_stack([np.linspace(-2.5, 6.0, 30), np.full(30, 1.5)])
+
+    walls, poly, _, _ = _snap_walls_orthogonal_manhattan(raw_walls, pts_m, theta=0.0, cam_xy_m=cams)
+    assert poly.area > 22.0
+    covered = sum(1 for p in cams if poly.buffer(0.2).contains(ShpPoint(float(p[0]), float(p[1]))))
+    assert covered == len(cams)
+    assert any(float(np.linalg.norm(w.b_m - w.a_m)) > 8.0 for w in walls)
+
+
+def test_recover_missing_support_tables_3d_t_shaped_workstation(tmp_path) -> None:
+    from shapely.geometry import box as shapely_box
+    from scenedex.pipeline.stage5_structure import (
+        manhattan_box_to_obb,
+        recover_missing_support_tables_3d,
+    )
+    from scenedex.schema import ObjectInstance, ObjectProfile
+
+    rng = np.random.default_rng(77)
+    z_floor = 0.05
+    z_top = 0.80
+
+    # Synthetic room: floor + white T-shaped tabletop (north bar + central peninsula) + walls
+    floor_pts = np.column_stack([rng.uniform(-2.0, 2.0, 800), rng.uniform(-1.5, 2.5, 800), np.full(800, z_floor)])
+    north_bar = np.column_stack([rng.uniform(-1.6, 1.8, 3000), rng.uniform(1.4, 2.2, 3000), rng.normal(z_top, 0.01, 3000)])
+    peninsula = np.column_stack([rng.uniform(-0.5, 0.9, 3000), rng.uniform(0.0, 1.4, 3000), rng.normal(z_top, 0.01, 3000)])
+    north_wall = np.column_stack([rng.uniform(-2.0, 2.0, 1500), np.full(1500, 2.35), rng.uniform(0.1, 2.5, 1500)])
+
+    pts_m = np.vstack([floor_pts, north_bar, peninsula, north_wall])
+    cols_u8 = np.vstack(
+        [
+            np.full((len(floor_pts), 3), [130, 100, 70], dtype=np.uint8),
+            np.full((len(north_bar) + len(peninsula), 3), [235, 235, 232], dtype=np.uint8),
+            np.full((len(north_wall), 3), [210, 210, 210], dtype=np.uint8),
+        ]
+    )
+
+    # Floating monitors/keyboards/laptops on the white T-shaped island + a chair beside the peninsula
+    objs = [
+        ObjectInstance(
+            instance_id="obj_004_tv",
+            obb=manhattan_box_to_obb(0.20, 0.55, 0.65, 1.15, z_top, z_top + 0.45, 0.0),
+            profile=ObjectProfile(category="computer monitor", fine_grained_name="Monitor"),
+        ),
+        ObjectInstance(
+            instance_id="obj_007_keyboard",
+            obb=manhattan_box_to_obb(0.55, 0.80, 0.70, 1.10, z_top, z_top + 0.06, 0.0),
+            profile=ObjectProfile(category="keyboard", fine_grained_name="Keyboard"),
+        ),
+        ObjectInstance(
+            instance_id="obj_009_laptop",
+            obb=manhattan_box_to_obb(-0.40, -0.05, 0.75, 1.15, z_top, z_top + 0.25, 0.0),
+            profile=ObjectProfile(category="laptop", fine_grained_name="Laptop"),
+        ),
+        ObjectInstance(
+            instance_id="obj_012_tv",
+            obb=manhattan_box_to_obb(-1.30, -0.75, 1.70, 2.00, z_top, z_top + 0.45, 0.0),
+            profile=ObjectProfile(category="monitor", fine_grained_name="Monitor 2"),
+        ),
+        ObjectInstance(
+            instance_id="obj_013_chair",
+            obb=manhattan_box_to_obb(-1.05, -0.55, 0.45, 1.00, z_floor, z_top + 0.12, 0.0),
+            profile=ObjectProfile(category="chair", fine_grained_name="Chair"),
+        ),
+    ]
+    poly = shapely_box(-2.0, -1.5, 2.0, 2.35)
+    sp_bboxes = [
+        {"id": 27, "class_name": "dining_table", "position": [0.20, 0.65, 0.42], "angle_z": 0.0, "scale": [1.40, 1.40, 0.75]}
+    ]
+
+    rec, _meta = recover_missing_support_tables_3d(
+        existing_objects=objs,
+        pts_m=pts_m,
+        cols_u8=cols_u8,
+        walls=[],
+        interior_poly=poly,
+        z_floor=z_floor,
+        theta=0.0,
+        assets_dir=tmp_path / "structures",
+        spatiallm_bboxes=sp_bboxes,
+    )
+    assert len(rec) >= 1
+    all_supported = set()
+    for r in rec:
+        assert r.profile.category in {"desk", "table"}
+        all_supported.update((r.extra or {}).get("supported_object_ids") or [])
+        # Grounded to floor and realistic desk height
+        corners = r.obb.corners()
+        assert abs(float(corners[:, 2].min()) - z_floor) < 0.02
+        assert abs(float(corners[:, 2].max()) - z_top) < 0.05
+    assert {"obj_004_tv", "obj_007_keyboard", "obj_009_laptop", "obj_012_tv"}.issubset(all_supported)
+
+
+
+
 

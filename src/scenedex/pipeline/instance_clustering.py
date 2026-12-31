@@ -50,6 +50,10 @@ LABEL_TO_GROUP: dict[str, str] = {
     "keyboard": "electronics",
     "bathtub": "bathroom",
     "toilet": "bathroom",
+    "robot": "robot",
+    "robot dog": "robot",
+    "quadruped robot": "robot",
+    "vacuum robot": "robot",
     "oven": "kitchen_appliance_large",
     "stove": "kitchen_appliance_large",
     "dishwasher": "kitchen_appliance_large",
@@ -90,6 +94,13 @@ LABEL_TO_GROUP: dict[str, str] = {
     "jacket": "clothing",
     "dish rack": "dishware",
     "power strip": "electronics",
+    "globe": "globe",
+    "world globe": "globe",
+    "teddy bear": "toy",
+    "stuffed animal": "toy",
+    "plush toy": "toy",
+    "toy": "toy",
+    "figurine": "toy",
 }
 
 # Support/container furniture groups vs small/attached objects that sit ON them:
@@ -123,6 +134,8 @@ SMALL_OR_PART_GROUPS: set[str] = {
     "trash can",
     "clock",
     "paper towel",
+    "globe",
+    "toy",
 }
 
 
@@ -192,8 +205,9 @@ def keep_largest_spatial_component(
     colors: np.ndarray,
     radius: float = 0.08,
     min_ratio: float = 0.15,
+    max_secondary_gap: float = 0.28,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Keep the main 3D connected component (plus sizable nearby parts) to drop background bleed."""
+    """Keep the main 3D connected component plus sizable nearby occluded parts to drop background bleed."""
     n = len(points)
     if n < 30:
         return points, colors
@@ -209,12 +223,133 @@ def keep_largest_spatial_component(
         return points, colors
     counts = np.bincount(labels)
     best = int(np.argmax(counts))
-    # Keep largest component (and any secondary component with >= min_ratio of largest size
-    # that sits close in 3D, e.g., chair legs separated by thin occlusion)
     keep_mask = labels == best
+
+    # Also retain sizable secondary components sitting close in 3D (e.g., tabletop halves split by
+    # a monitor/laptop base or chair legs separated by thin foreground occlusion).
+    if min_ratio > 0.0 and max_secondary_gap > 0.0:
+        min_sec_cnt = max(20, int(round(float(min_ratio) * int(counts[best]))))
+        main_tree = cKDTree(points[keep_mask])
+        for cid in range(n_comp):
+            if cid == best or int(counts[cid]) < min_sec_cnt:
+                continue
+            c_mask = labels == cid
+            dists, _ = main_tree.query(points[c_mask], k=1)
+            if float(np.min(dists)) <= max_secondary_gap:
+                keep_mask |= c_mask
+
     if int(keep_mask.sum()) >= 20:
         return points[keep_mask], colors[keep_mask]
     return points, colors
+
+
+def split_significant_spatial_components(
+    points: np.ndarray,
+    colors: np.ndarray,
+    *,
+    radius: float = 0.08,
+    min_points: int = 180,
+    min_ratio: float = 0.15,
+    merge_gap: float = 0.22,
+    min_split_span_m: float = 0.45,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Decompose a large support-furniture cloud into coherent 3D components without dropping real wings.
+
+    - Tiny distant debris is dropped.
+    - Nearby components whose union remains compact (e.g. a single desk sliced in half by a laptop
+      or monitor stand) are re-merged into one piece.
+    - Distinct large pieces that bridged in an L/T shape (e.g. two pushed-together office desks
+      whose combined 2D AABB would waste >35% empty space) are returned as separate clean clusters
+      instead of silently deleting the smaller desk.
+    """
+    n = len(points)
+    if n < 30:
+        return [(points, colors)]
+    tree = cKDTree(points)
+    pairs = tree.query_pairs(r=radius, output_type="ndarray")
+    if len(pairs) == 0:
+        return [(points, colors)]
+    rows = np.concatenate([pairs[:, 0], pairs[:, 1]])
+    cols = np.concatenate([pairs[:, 1], pairs[:, 0]])
+    graph = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n))
+    n_comp, labels = connected_components(graph, directed=False)
+    if n_comp <= 1:
+        return [(points, colors)]
+
+    counts = np.bincount(labels)
+    order = np.argsort(-counts)
+    best_cnt = int(counts[order[0]])
+    sig_thresh = max(int(min_points), int(round(float(min_ratio) * best_cnt)))
+
+    # Seed groups with every sizable component (or just the largest if none pass sig_thresh)
+    groups: list[list[int]] = [[int(order[0])]]
+    for cid in order[1:]:
+        cid_i = int(cid)
+        if int(counts[cid_i]) < sig_thresh:
+            continue
+        c_pts = points[labels == cid_i]
+        span_xy = float(np.max(c_pts[:, :2].max(axis=0) - c_pts[:, :2].min(axis=0)))
+        if span_xy >= min_split_span_m:
+            groups.append([cid_i])
+
+    # Attach non-seed nearby fragments (e.g. occluded legs/strips) to their closest seed group
+    seed_cids = {g[0] for g in groups}
+    group_trees = [cKDTree(points[labels == g[0]]) for g in groups]
+    for cid in order[1:]:
+        cid_i = int(cid)
+        if cid_i in seed_cids or int(counts[cid_i]) < 20:
+            continue
+        c_pts = points[labels == cid_i]
+        best_gi, best_d = -1, merge_gap
+        for gi, gt in enumerate(group_trees):
+            d_min = float(np.min(gt.query(c_pts, k=1)[0]))
+            if d_min <= best_d:
+                best_d = d_min
+                best_gi = gi
+        if best_gi >= 0:
+            groups[best_gi].append(cid_i)
+
+    # Re-merge seed groups that are actually two close halves of ONE single rectangular piece
+    if len(groups) > 1:
+        merged_groups: list[list[int]] = []
+        for g in groups:
+            g_mask = np.isin(labels, g)
+            g_pts = points[g_mask]
+            g_lo, g_hi = g_pts[:, :2].min(axis=0), g_pts[:, :2].max(axis=0)
+            g_area = max(0.02, float((g_hi[0] - g_lo[0]) * (g_hi[1] - g_lo[1])))
+            g_z_med = float(np.median(g_pts[:, 2]))
+
+            merged_into = -1
+            for mi, mg in enumerate(merged_groups):
+                m_pts = points[np.isin(labels, mg)]
+                if abs(float(np.median(m_pts[:, 2])) - g_z_med) > 0.14:
+                    continue
+                d_min = float(np.min(cKDTree(m_pts).query(g_pts, k=1)[0]))
+                if d_min > merge_gap:
+                    continue
+                m_lo, m_hi = m_pts[:, :2].min(axis=0), m_pts[:, :2].max(axis=0)
+                m_area = max(0.02, float((m_hi[0] - m_lo[0]) * (m_hi[1] - m_lo[1])))
+                u_lo = np.minimum(g_lo, m_lo)
+                u_hi = np.maximum(g_hi, m_hi)
+                u_area = float((u_hi[0] - u_lo[0]) * (u_hi[1] - u_lo[1]))
+                if u_area <= 1.35 * (g_area + m_area):
+                    merged_into = mi
+                    break
+            if merged_into >= 0:
+                merged_groups[merged_into].extend(g)
+            else:
+                merged_groups.append(list(g))
+        groups = merged_groups
+
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for g in groups:
+        g_mask = np.isin(labels, g)
+        if int(g_mask.sum()) >= 20:
+            out.append((points[g_mask], colors[g_mask]))
+    if not out:
+        return [(points[labels == int(order[0])], colors[labels == int(order[0])])]
+    out.sort(key=lambda pc: len(pc[0]), reverse=True)
+    return out
 
 
 @dataclass
@@ -242,6 +377,37 @@ class Observation3D:
         self.aabb_min = self.points_w.min(axis=0)
         self.aabb_max = self.points_w.max(axis=0)
         self.centroid = self.points_w.mean(axis=0)
+
+    def __getstate__(self) -> dict[str, object]:
+        """Compact bbox-cropped bit-packed mask serialization (~20-40x smaller .pkl for whole-floor scans)."""
+        state = self.__dict__.copy()
+        m = self.mask
+        if isinstance(m, np.ndarray) and m.ndim == 2:
+            mh, mw = m.shape
+            ys, xs = np.nonzero(m)
+            if len(ys) > 0:
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                sub = np.ascontiguousarray(m[y0:y1, x0:x1], dtype=bool)
+                packed = np.packbits(sub.ravel())
+                state["mask"] = ("_packed_bbox_v1", mh, mw, y0, y1, x0, x1, packed)
+            else:
+                state["mask"] = ("_packed_empty_v1", mh, mw)
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        raw_m = state.get("mask")
+        if isinstance(raw_m, tuple) and raw_m and raw_m[0] == "_packed_bbox_v1":
+            _, mh, mw, y0, y1, x0, x1, packed = raw_m
+            full = np.zeros((mh, mw), dtype=bool)
+            bh, bw = y1 - y0, x1 - x0
+            bits = np.unpackbits(packed)[: bh * bw].reshape(bh, bw).astype(bool)
+            full[y0:y1, x0:x1] = bits
+            state["mask"] = full
+        elif isinstance(raw_m, tuple) and raw_m and raw_m[0] == "_packed_empty_v1":
+            _, mh, mw = raw_m
+            state["mask"] = np.zeros((mh, mw), dtype=bool)
+        self.__dict__.update(state)
 
 
 def lift_detection_to_3d(
@@ -314,7 +480,14 @@ def lift_detection_to_3d(
     if len(pts_w) < min_points:
         return None
 
-    pts_w, cols = keep_largest_spatial_component(pts_w, cols, radius=0.09)
+    is_support = canonical_group(det.label) in SUPPORT_FURNITURE_GROUPS
+    pts_w, cols = keep_largest_spatial_component(
+        pts_w,
+        cols,
+        radius=0.09,
+        min_ratio=0.12 if is_support else 0.15,
+        max_secondary_gap=0.35 if is_support else 0.25,
+    )
     if len(pts_w) < min_points:
         return None
 
@@ -645,15 +818,30 @@ def cluster_observations_3d(
     clusters: list[ObjectCluster] = []
     next_id = 0
 
-    # Pass 1: Incremental frame-ordered association
+    # Pass 1: Incremental frame-ordered association with vectorized AABB pre-filtering
+    cap = 256
+    cl_mins = np.empty((cap, 3), dtype=np.float64)
+    cl_maxs = np.empty((cap, 3), dtype=np.float64)
+    pad = geo_radius + 0.04
+
     for obs in sorted(observations, key=lambda o: (o.frame_idx, -o.score)):
         obs_tree = cKDTree(obs.points_w)
         best_cluster: ObjectCluster | None = None
+        best_cl_idx = -1
         best_aff = 0.0
 
-        for cl in clusters:
-            if not _aabb_overlaps(obs.aabb_min, obs.aabb_max, cl.aabb_min, cl.aabb_max, pad=geo_radius + 0.04):
-                continue
+        n_cl = len(clusters)
+        if n_cl > 0:
+            hit_mask = (
+                np.all(obs.aabb_min[None, :] <= cl_maxs[:n_cl] + pad, axis=1)
+                & np.all(cl_mins[:n_cl] <= obs.aabb_max[None, :] + pad, axis=1)
+            )
+            cand_indices = np.nonzero(hit_mask)[0]
+        else:
+            cand_indices = np.empty(0, dtype=np.int64)
+
+        for ci in cand_indices:
+            cl = clusters[int(ci)]
             should_merge, aff = _compute_pair_affinity(
                 obs.points_w,
                 obs_tree,
@@ -668,30 +856,51 @@ def cluster_observations_3d(
             if should_merge and aff > best_aff:
                 best_aff = aff
                 best_cluster = cl
+                best_cl_idx = int(ci)
 
         if best_cluster is not None:
             best_cluster.add_observation(obs, voxel_size=voxel_size)
+            cl_mins[best_cl_idx] = best_cluster.aabb_min
+            cl_maxs[best_cl_idx] = best_cluster.aabb_max
         else:
             cl = ObjectCluster(cluster_id=next_id)
             next_id += 1
             cl.add_observation(obs, voxel_size=voxel_size)
+            if n_cl >= cap:
+                cap *= 2
+                cl_mins = np.resize(cl_mins, (cap, 3))
+                cl_maxs = np.resize(cl_maxs, (cap, 3))
+            cl_mins[n_cl] = cl.aabb_min
+            cl_maxs[n_cl] = cl.aabb_max
             clusters.append(cl)
 
-    # Pass 2: Global post-merge (resolves transitive bridges when left/right views connect via middle view)
+    # Pass 2: Global post-merge with vectorized AABB candidate filtering
     for _ in range(3):
         merged_any = False
         clusters.sort(key=lambda c: len(c.points_w), reverse=True)
-        alive = [True] * len(clusters)
-        for i in range(len(clusters)):
+        n_c = len(clusters)
+        if n_c <= 1:
+            break
+        alive = np.ones(n_c, dtype=bool)
+        c_mins = np.array([c.aabb_min for c in clusters], dtype=np.float64)
+        c_maxs = np.array([c.aabb_max for c in clusters], dtype=np.float64)
+        for i in range(n_c):
             if not alive[i]:
                 continue
             ci = clusters[i]
-            for j in range(i + 1, len(clusters)):
+            if i + 1 >= n_c:
+                break
+            rem_alive = alive[i + 1 :]
+            ov_mask = (
+                rem_alive
+                & np.all(ci.aabb_min[None, :] <= c_maxs[i + 1 :] + pad, axis=1)
+                & np.all(c_mins[i + 1 :] <= ci.aabb_max[None, :] + pad, axis=1)
+            )
+            for rel_j in np.nonzero(ov_mask)[0]:
+                j = i + 1 + int(rel_j)
                 if not alive[j]:
                     continue
                 cj = clusters[j]
-                if not _aabb_overlaps(ci.aabb_min, ci.aabb_max, cj.aabb_min, cj.aabb_max, pad=geo_radius + 0.04):
-                    continue
                 should_merge, _ = _compute_pair_affinity(
                     ci.points_w,
                     ci.kdtree(),
@@ -705,9 +914,11 @@ def cluster_observations_3d(
                 )
                 if should_merge:
                     ci.merge_from(cj, voxel_size=voxel_size)
+                    c_mins[i] = ci.aabb_min
+                    c_maxs[i] = ci.aabb_max
                     alive[j] = False
                     merged_any = True
-        clusters = [c for c, ok in zip(clusters, alive) if ok]
+        clusters = [c for c, ok in zip(clusters, alive.tolist()) if ok]
         if not merged_any:
             break
 
@@ -741,15 +952,87 @@ def cluster_observations_3d(
             adapt_r = float(np.clip(np.median(nn_d[:, 1]) * 3.0, 0.08, 0.16))
         else:
             adapt_r = 0.10
-        clean_pts, clean_cols = keep_largest_spatial_component(clean_pts, clean_cols, radius=adapt_r)
-        if len(clean_pts) < min_points:
-            continue
-        cl.points_w = clean_pts
-        cl.colors_rgb = clean_cols
-        cl.aabb_min = clean_pts.min(axis=0)
-        cl.aabb_max = clean_pts.max(axis=0)
-        cl._kdtree = None
-        final_clusters.append(cl)
+
+        is_support_cl = cl.primary_group() in SUPPORT_FURNITURE_GROUPS
+        if is_support_cl:
+            components = split_significant_spatial_components(
+                clean_pts,
+                clean_cols,
+                radius=max(adapt_r, 0.11),
+                min_points=min_points,
+                min_ratio=0.15,
+                merge_gap=0.22,
+                min_split_span_m=0.45,
+            )
+        else:
+            c_pts, c_cols = keep_largest_spatial_component(
+                clean_pts, clean_cols, radius=adapt_r, min_ratio=0.15, max_secondary_gap=0.24
+            )
+            components = [(c_pts, c_cols)]
+
+        if len(components) == 1:
+            comp_pts, comp_cols = components[0]
+            if len(comp_pts) < min_points:
+                continue
+            cl.points_w = comp_pts
+            cl.colors_rgb = comp_cols
+            cl.aabb_min = comp_pts.min(axis=0)
+            cl.aabb_max = comp_pts.max(axis=0)
+            cl._kdtree = None
+            final_clusters.append(cl)
+        else:
+            # Assign each component its matching subset of observations so bridged multi-desk
+            # islands split into clean separate instances instead of dropping the smaller table!
+            match_r = max(geo_radius + 0.05, adapt_r + 0.04)
+            for comp_idx, (comp_pts, comp_cols) in enumerate(components):
+                if len(comp_pts) < min_points:
+                    continue
+                comp_tree = cKDTree(comp_pts)
+                c_min = comp_pts.min(axis=0)
+                c_max = comp_pts.max(axis=0)
+                matched_obs: list[Observation3D] = []
+                for ob in cl.observations:
+                    if not _aabb_overlaps(ob.aabb_min, ob.aabb_max, c_min, c_max, match_r):
+                        continue
+                    ob_pts = ob.points_w
+                    if len(ob_pts) > 800:
+                        ob_pts = ob_pts[np.linspace(0, len(ob_pts) - 1, 800, dtype=int)]
+                    d_ob, _ = comp_tree.query(ob_pts, k=1)
+                    hit_n = int(np.sum(d_ob <= match_r))
+                    if hit_n >= 20 or (len(ob_pts) > 0 and (hit_n / float(len(ob_pts))) >= 0.12):
+                        matched_obs.append(ob)
+                if not matched_obs:
+                    if comp_idx == 0:
+                        matched_obs = list(cl.observations)
+                    else:
+                        continue
+                sub_views = len({o.frame_idx for o in matched_obs})
+                sub_max_sc = max((o.score for o in matched_obs), default=0.0)
+                if sub_views < min_views and not (
+                    sub_max_sc >= single_view_min_score and len(comp_pts) >= single_view_min_points
+                ):
+                    continue
+                sub_cl = ObjectCluster(cluster_id=cl.cluster_id if comp_idx == 0 else next_id)
+                if comp_idx > 0:
+                    next_id += 1
+                sub_cl.observations = matched_obs
+                sub_cl.points_w = comp_pts
+                sub_cl.colors_rgb = comp_cols
+                sub_cl.dino_feat_sum = np.zeros_like(cl.dino_feat_sum, dtype=np.float64)
+                for ob in matched_obs:
+                    sub_cl.dino_feat_sum = sub_cl.dino_feat_sum + ob.dino_feat.astype(np.float64) * max(ob.score, 0.1)
+                    vote_w = ob.score * float(np.sqrt(max(len(ob.points_w), 1)))
+                    sub_cl.label_scores[ob.label] = sub_cl.label_scores.get(ob.label, 0.0) + vote_w
+                    sub_cl.label_counts[ob.label] = sub_cl.label_counts.get(ob.label, 0) + 1
+                    for alt_lbl, alt_sc in ob.alt_labels:
+                        sub_cl.label_scores[alt_lbl] = (
+                            sub_cl.label_scores.get(alt_lbl, 0.0)
+                            + 0.35 * alt_sc * float(np.sqrt(max(len(ob.points_w), 1)))
+                        )
+                sub_cl.aabb_min = c_min
+                sub_cl.aabb_max = c_max
+                sub_cl._kdtree = None
+                final_clusters.append(sub_cl)
 
     # Deterministic ordering: most observed views & points first
     final_clusters.sort(key=lambda c: (len(c.distinct_frames()), len(c.points_w)), reverse=True)
@@ -942,23 +1225,44 @@ def export_cluster_multiview_crops(
         if prev is None or (obs.score * len(obs.points_w)) > (prev.score * len(prev.points_w)):
             best_per_frame[obs.frame_idx] = obs
 
-    ranked: list[tuple[float, float, Observation3D]] = []
+    raw_entries: list[tuple[float, float, int, bool, float, float, Observation3D]] = []
     for obs in best_per_frame.values():
+        frame = frames_by_idx.get(obs.frame_idx)
+        if frame is not None:
+            fw, fh = float(frame.intrinsics.width), float(frame.intrinsics.height)
+        else:
+            mh, mw = obs.mask.shape[:2]
+            fw, fh = float(max(mw, 1)), float(max(mh, 1))
         cam_vec = obs.camera_pos - center
         azimuth = float(np.arctan2(cam_vec[1], cam_vec[0]))
         x1, y1, x2, y2 = obs.xyxy
-        area_bonus = min(np.sqrt(max((x2 - x1) * (y2 - y1), 1.0)) / 400.0, 1.5)
+        bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
+        area_frac = (bw * bh) / max(fw * fh, 1.0)
+        n_clip = int(x1 <= 3) + int(y1 <= 3) + int(x2 >= fw - 4) + int(y2 >= fh - 4)
+        usable = min(bw, bh) >= max(24.0, 28.0 * min(1.0, fw / 1280.0))
+        # Resolution-invariant area bonus + mild HD tie-breaker; unclipped complete views lead ONLY
+        # when they are not tiny occluded slivers compared to clear clipped views of large furniture!
+        area_bonus = min(np.sqrt(area_frac) * 3.0, 1.5)
+        res_bonus = 0.20 * min(1.0, fw / 1920.0)
         sharp_bonus = min(obs.sharpness / 80.0, 1.0)
-        q = 2.0 * obs.score + area_bonus + 0.5 * sharp_bonus
-        ranked.append((q, azimuth, obs))
-    ranked.sort(key=lambda x: x[0], reverse=True)
+        clip_pen = 0.0 if n_clip == 0 else (0.35 if n_clip == 1 else 0.65)
+        q = 2.0 * obs.score + area_bonus + res_bonus + 0.4 * sharp_bonus - clip_pen
+        raw_entries.append((area_frac, q, n_clip, usable, azimuth, fw, obs))
 
-    chosen: list[tuple[float, float, Observation3D]] = []
+    max_area_frac = max((e[0] for e in raw_entries), default=0.0)
+    ranked: list[tuple[int, float, float, Observation3D]] = []
+    for area_frac, q, n_clip, usable, azimuth, _fw, obs in raw_entries:
+        is_substantial = area_frac >= max(0.015, 0.30 * max_area_frac)
+        complete_tier = 1 if (n_clip == 0 and usable and is_substantial) else 0
+        ranked.append((complete_tier, q, azimuth, obs))
+    ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    chosen: list[tuple[int, float, float, Observation3D]] = []
     for cand in ranked:
         if len(chosen) >= max_crops:
             break
         if all(
-            abs(np.arctan2(np.sin(cand[1] - c[1]), np.cos(cand[1] - c[1]))) > 0.40
+            abs(np.arctan2(np.sin(cand[2] - c[2]), np.cos(cand[2] - c[2]))) > 0.40
             for c in chosen
         ):
             chosen.append(cand)
@@ -971,7 +1275,7 @@ def export_cluster_multiview_crops(
     context_rel: str | None = None
     crop_rels: list[str] = []
 
-    for k, (_, az_rad, obs) in enumerate(chosen):
+    for k, (_, _, az_rad, obs) in enumerate(chosen):
         frame = frames_by_idx[obs.frame_idx]
         rgb = frame.load_rgb()
         h, w = rgb.shape[:2]

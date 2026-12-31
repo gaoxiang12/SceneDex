@@ -122,11 +122,14 @@ STRICT APPRAISAL RULES:
 
 def is_architectural_fixture(obj: ObjectInstance) -> bool:
     """Fast-path detector for Stage 5 synthetic architectural fixtures (non-retail)."""
+    extra = obj.extra or {}
+    if obj.profile.source == "stage5_occluded_furniture_recovery" or extra.get("stage5_role") == "workstation_desk":
+        return False
     if obj.profile.source == "stage5_architectural_fixture":
         return True
     if obj.instance_id.startswith("arch_"):
         return True
-    if bool((obj.extra or {}).get("stage5_fixture")):
+    if bool(extra.get("stage5_fixture")):
         return True
     return False
 
@@ -208,6 +211,11 @@ def derive_retail_size_spec(obj: ObjectInstance) -> str:
             seat_hint = "1-seat" if span_m < 1.15 else ("2-seat" if span_m < 1.75 else "3+ seat / sectional")
             return f"{base}; {span_m:.2f} m width ({seat_hint})"
         return f"{base}; {span_m:.2f} m primary span, {h_cm / 100.0:.2f} m height"
+
+    # Robots (quadruped, wheeled-legged, humanoid, service/vacuum robots)
+    if any(k in text_blob for k in ("robot", "quadruped", "unitree", "机器狗", "机器人", "轮足", "四足")):
+        span_m = max(w_cm, d_cm) / 100.0
+        return f"{base}; robotic hardware platform ({span_m:.2f} m body length, {h_cm:.0f} cm standing height)"
 
     # Soundbars / speakers
     if any(k in text_blob for k in ("soundbar", "speaker", "音箱")):

@@ -90,11 +90,13 @@ def _precompute_crop_masks(
     views: list[dict],
     device: torch.device,
     crop_size: int = 192,
+    *,
+    include_clipped_views: bool = False,
 ) -> list[dict]:
-    """Precompute cropped SAM 3 masks + distance maps & azimuth-balanced view weights."""
+    """Precompute cropped SAM 3 masks + RGB-D occlusion depth maps + in-frame masks & azimuth-balanced weights."""
     pre = []
     unclipped = [v for v in views if not v["clipped"]]
-    use_views = unclipped if len(unclipped) >= 2 else views
+    use_views = views if (include_clipped_views or len(unclipped) < 2) else unclipped
     # Azimuth-balanced weighting so side-3/4 views (e.g. az=85) have strong voice alongside front views (az=128)!
     azims = np.array([v["azim_deg"] for v in use_views], dtype=np.float64)
     for i, v in enumerate(use_views):
@@ -106,6 +108,8 @@ def _precompute_crop_masks(
         xs = cx0 + (np.arange(crop_size) + 0.5) * ((cx1 - cx0) / crop_size)
         ys = cy0 + (np.arange(crop_size) + 0.5) * ((cy1 - cy0) / crop_size)
         gx, gy = np.meshgrid(xs, ys)
+        H_img, W_img = v["mask"].shape[:2]
+        in_img_crop = (gx >= 0.0) & (gx <= float(W_img - 1)) & (gy >= 0.0) & (gy <= float(H_img - 1))
         gt_crop = (
             cv2.remap(
                 v["mask"].astype(np.float32),
@@ -117,10 +121,22 @@ def _precompute_crop_masks(
             )
             > 0.5
         )
+        depth_crop_t = None
+        if v.get("depth_mm") is not None:
+            d_crop = cv2.remap(
+                np.asarray(v["depth_mm"], dtype=np.float32),
+                gx.astype(np.float32),
+                gy.astype(np.float32),
+                interpolation=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            depth_crop_t = torch.from_numpy(d_crop).to(device=device, dtype=torch.float32)
+
         # Inverse density in azimuth (views within 12 deg share weight) * sharpness factor
         n_near = float(np.sum(np.abs(azims - azims[i]) < 12.0))
         w_v = (1.0 / max(n_near, 1.0)) * float(np.clip(np.sqrt(v["area"]) / 100.0, 0.5, 2.0))
-        if v["clipped"]:
+        if v["clipped"] and not include_clipped_views:
             w_v *= 0.35
         pre.append(
             {
@@ -129,6 +145,8 @@ def _precompute_crop_masks(
                 "T_cw": T_cw,
                 "K_crop": K_crop,
                 "gt_t": torch.from_numpy(gt_crop).to(device=device),
+                "in_img_t": torch.from_numpy(in_img_crop).to(device=device),
+                "depth_crop_t": depth_crop_t,
                 "weight": w_v,
             }
         )
@@ -136,6 +154,40 @@ def _precompute_crop_masks(
     for p in pre:
         p["weight"] /= max(w_sum, 1e-8)
     return pre
+
+
+def _compute_occlusion_aware_iou_batch(
+    pred_m: torch.Tensor,
+    pred_depth_mm: torch.Tensor | None,
+    gt_t: torch.Tensor,
+    in_img_t: torch.Tensor | None,
+    depth_crop_t: torch.Tensor | None,
+    *,
+    occ_margin_mm: float = 80.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute `(occ_aware_iou, raw_iou)` for a batch `(B, H, W)` of rendered silhouettes.
+
+    Pixels extending outside the camera image frame OR occluded behind a closer real foreground
+    surface (`pred_depth_mm > depth_crop_t + occ_margin_mm` outside `gt_t`) are treated as
+    don't-care so complete 3D objects are never penalized for real-world foreground occluders
+    (e.g., a half-open bathroom door or vanity blocking a full bathtub).
+    """
+    gt_b = gt_t[None]
+    inter_raw = (pred_m & gt_b).flatten(1).sum(1).float()
+    union_raw = (pred_m | gt_b).flatten(1).sum(1).float().clamp_min(1.0)
+    raw_iou = inter_raw / union_raw
+
+    dont_care = (~in_img_t)[None] if in_img_t is not None else torch.zeros_like(pred_m)
+    if depth_crop_t is not None and pred_depth_mm is not None:
+        d_obs = depth_crop_t[None]
+        fg_occ = (d_obs > 80.0) & (pred_depth_mm > d_obs + float(occ_margin_mm)) & (~gt_b)
+        dont_care = dont_care | fg_occ
+
+    vis_pred = pred_m & (~dont_care)
+    inter_occ = (vis_pred & gt_b).flatten(1).sum(1).float()
+    union_occ = (vis_pred | gt_b).flatten(1).sum(1).float().clamp_min(1.0)
+    occ_iou = inter_occ / union_occ
+    return occ_iou, raw_iou
 
 
 def _score_batch_silhouette_and_chamfer(
@@ -160,9 +212,11 @@ def _score_batch_silhouette_and_chamfer(
         K_b = pv["K_crop"][None].expand(n, 3, 3)
         buf = renderer.render_batch(mesh_asset, R_c, t_c, K_b, crop_size)
         pred_m = buf["mask"][:, 0] > 0.5
-        inter = (pred_m & pv["gt_t"][None]).flatten(1).sum(1).float()
-        union = (pred_m | pv["gt_t"][None]).flatten(1).sum(1).float().clamp_min(1.0)
-        ious += pv["weight"] * (inter / union).cpu().numpy()
+        pred_d = buf["depth"][:, 0] if "depth" in buf else None
+        occ_iou, _ = _compute_occlusion_aware_iou_batch(
+            pred_m, pred_d, pv["gt_t"], pv.get("in_img_t"), pv.get("depth_crop_t")
+        )
+        ious += pv["weight"] * occ_iou.cpu().numpy()
 
     chamfer_mm = np.zeros(n, dtype=np.float64)
     if stage2_pts_mm is not None and len(stage2_pts_mm) >= 20:
@@ -251,11 +305,22 @@ def _bake_multiview_vertex_colors(
     observed = weight_acc > 1e-6
     colors = np.zeros((n_v, 4), dtype=np.uint8)
     colors[:, 3] = 255
+    has_rich_base = (
+        getattr(mesh_mm.visual, "vertex_colors", None) is not None
+        and len(mesh_mm.visual.vertex_colors) == n_v
+        and float(np.std(np.asarray(mesh_mm.visual.vertex_colors)[:, :3].astype(np.float32))) > 10.0
+    )
     if np.any(observed):
         obs_rgb = np.clip(color_acc[observed] / weight_acc[observed, None], 0, 255)
         colors[observed, :3] = obs_rgb.astype(np.uint8)
-        fill_rgb = np.percentile(obs_rgb, 35, axis=0).astype(np.uint8)
-        colors[~observed, :3] = fill_rgb
+        if has_rich_base:
+            base_c = np.asarray(mesh_mm.visual.vertex_colors, dtype=np.uint8)[:, :3]
+            colors[~observed, :3] = base_c[~observed]
+        else:
+            fill_rgb = np.percentile(obs_rgb, 35, axis=0).astype(np.uint8)
+            colors[~observed, :3] = fill_rgb
+    elif has_rich_base:
+        colors[:, :3] = np.asarray(mesh_mm.visual.vertex_colors, dtype=np.uint8)[:, :3]
     else:
         colors[:, :3] = 160
 
@@ -281,6 +346,8 @@ def _polish_pose_and_scale_multiview(
     max_trans_mm: float = 120.0,
     max_log_scale: float = 0.35,
     aniso_reg: float = 0.08,
+    scale_prior_reg: float = 0.015,
+    lock_horizontal_tilt: bool = False,
     maxfev: int = 340,
     tag: str = "polish",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, dict[int, float]]:
@@ -334,10 +401,12 @@ def _polish_pose_and_scale_multiview(
             R_c = pv["T_cw"][:3, :3][None] @ R_t
             t_c = t_t @ pv["T_cw"][:3, :3].T + pv["T_cw"][:3, 3][None]
             buf = renderer.render_batch(asset, R_c, t_c, pv["K_crop"][None], crop_size)
-            pred = buf["mask"][0, 0] > 0.5
-            inter = float((pred & pv["gt_t"]).sum().item())
-            union = float((pred | pv["gt_t"]).sum().item())
-            viou = inter / max(union, 1.0)
+            pred_m = buf["mask"][:, 0] > 0.5
+            pred_d = buf["depth"][:, 0] if "depth" in buf else None
+            occ_iou, _ = _compute_occlusion_aware_iou_batch(
+                pred_m, pred_d, pv["gt_t"], pv.get("in_img_t"), pv.get("depth_crop_t")
+            )
+            viou = float(occ_iou[0].item())
             iou_w += pv["weight"] * viou
             per_view[pv["frame_idx"]] = viou
 
@@ -348,10 +417,10 @@ def _polish_pose_and_scale_multiview(
             med_d = float(np.median(dists))
             depth_pen = 0.0010 * max(0.0, med_d - 10.0)
 
-        # Keep tabletop object upright (gentle penalty on world roll/pitch tilt) + gentle scale reg
+        # Keep tabletop/floor object upright (gentle penalty on world roll/pitch tilt) + scale reg
         tilt_reg = 0.15 * float(params[0] ** 2 + params[1] ** 2)
         log_s = params[6:9]
-        scale_reg = aniso_reg * float(np.var(log_s)) + 0.015 * float(np.mean(log_s ** 2))
+        scale_reg = aniso_reg * float(np.var(log_s)) + float(scale_prior_reg) * float(np.mean(log_s ** 2))
 
         loss = (1.0 - iou_w) + depth_pen + tilt_reg + scale_reg
         return loss, iou_w, per_view
@@ -359,7 +428,7 @@ def _polish_pose_and_scale_multiview(
     x0 = np.zeros(9, dtype=np.float64)
     loss0, iou0, pv0 = _eval(x0)
 
-    tilt_lim = min(0.14, max_rot_rad)  # ~8 deg max pitch/roll around gravity-upright
+    tilt_lim = 0.0 if lock_horizontal_tilt else min(0.14, max_rot_rad)  # ~8 deg max pitch/roll around gravity-upright
     bounds = [
         (-tilt_lim, tilt_lim),
         (-tilt_lim, tilt_lim),

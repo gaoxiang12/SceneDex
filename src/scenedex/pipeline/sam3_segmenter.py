@@ -47,6 +47,8 @@ DEFAULT_INDOOR_PROMPTS: tuple[str, ...] = (
     "bathtub",
     "toilet",
     "rug",
+    "robot",
+    "robot dog",
     # Everyday & tabletop items
     "bottle",
     "cup",
@@ -90,6 +92,10 @@ DEFAULT_INDOOR_PROMPTS: tuple[str, ...] = (
     "packaged food",
     "snack",
     "tray",
+    "globe",
+    "teddy bear",
+    "stuffed animal",
+    "plush toy",
 )
 
 # Compact open-vocabulary prompt bank tuned for dense retail/pantry snack shelves.

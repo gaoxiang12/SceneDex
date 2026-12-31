@@ -258,6 +258,64 @@
 
     .empty { text-align: center; color: var(--muted); padding: 24px 12px; font-size: 14px; }
     .hidden { display: none !important; }
+
+    /* Live GPU Pool & Queue Dashboard */
+    .queue-board {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .queue-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .q-stat {
+      flex: 1 1 140px;
+      padding: 10px 13px;
+      border-radius: 11px;
+      background: var(--panel-soft);
+      border: 1px solid var(--border);
+    }
+    .q-stat .qlbl { font-size: 12px; color: var(--muted); }
+    .q-stat .qval { font-size: 18px; font-weight: 700; color: var(--text-strong); margin-top: 2px; }
+    .q-stat .qval.ok { color: var(--sage); }
+    .q-stat .qval.warn { color: var(--amber); }
+    .q-stat .qval.full { color: var(--danger); }
+    .gpu-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .gpu-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: 99px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-soft);
+      color: var(--text);
+    }
+    .gpu-chip .gdot {
+      width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    }
+    .gpu-chip.idle { border-color: rgba(47, 125, 87, 0.35); background: var(--sage-bg); color: #1f5c3e; }
+    .gpu-chip.idle .gdot { background: var(--sage); }
+    .gpu-chip.assigned { border-color: rgba(180, 83, 9, 0.38); background: var(--amber-bg); color: var(--amber); }
+    .gpu-chip.assigned .gdot { background: var(--amber); }
+    .gpu-chip.busy { border-color: rgba(194, 65, 59, 0.35); background: var(--danger-bg); color: var(--danger); }
+    .gpu-chip.busy .gdot { background: var(--danger); }
+    .privacy-note {
+      font-size: 12.5px;
+      color: var(--muted);
+      background: #fff8ee;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+    }
     .toast {
       position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 60;
       background: #fffcf7; border: 1.5px solid var(--sage); color: var(--sage);
@@ -281,13 +339,31 @@
       <div class="brand-dot"></div>
       <div>
         <div class="brand-title">SceneDex 场景图鉴 · 视频建图</div>
-        <div class="brand-sub">手机拍视频上传 → 自动 3D 重建与 Qwen 物体图鉴</div>
+        <div class="brand-sub">手机拍视频上传 → 自动 3D 场景重建与智能物体图鉴</div>
       </div>
     </a>
     <a class="nav-btn" href="/">← 进入 3D 场景工作室</a>
   </header>
 
   <main class="container">
+    <!-- Live Queue Status Board -->
+    <section class="card hidden" id="queue-board-card">
+      <div class="card-head">
+        <div>
+          <h2 id="queue-board-title">任务排队与服务状态</h2>
+          <div class="sub" id="queue-policy-sub">按上传顺序自动排队处理</div>
+        </div>
+        <span class="pill queued" id="queue-badge-pill">检查中...</span>
+      </div>
+      <div class="card-body queue-board">
+        <div class="queue-stats" id="queue-stats"></div>
+        <div class="gpu-chips hidden" id="gpu-chips"></div>
+        <div class="privacy-note hidden" id="public-privacy-note">
+          🔒 <b>不记名隐私保护已开启</b>：无需注册登录，你上传的视频与重建结果仅持有本浏览器自动保存的私密令牌可见，他人无法查看或删除你的任务。请及时下载便携 <code>.zip</code> 地图包离线保存。
+        </div>
+      </div>
+    </section>
+
     <!-- Upload Form Card -->
     <section class="card">
       <div class="card-head">
@@ -301,7 +377,7 @@
           <input type="file" id="video-input" accept="video/*,.mp4,.mov,.m4v,.webm,.mkv" />
           <div class="dz-icon">📱🎬</div>
           <div class="dz-title">点击选择或拍摄视频（也可直接拖拽到此处）</div>
-          <div class="dz-hint">推荐时长 15–60 秒 · 分片断点上传，弱网不丢包</div>
+          <div class="dz-hint" id="dz-hint">支持 MP4 / MOV / WebM · 12 MB 自动分片上传</div>
         </div>
 
         <div class="file-preview hidden" id="file-preview">
@@ -343,9 +419,9 @@
           </div>
 
           <div class="field full">
-            <label>统一精细建图流水线（与 ARKitScenes 同规格）</label>
+            <label>自动 3D 场景图鉴重建</label>
             <div class="tips" style="margin-top:0">
-              <b>全量精细重建（无 TSDF 孔洞）</b>：DA3-LARGE-1.1 位姿深度 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF 精定位 → SigLIP 2 五门控自动 QA → 原生分辨率高清 UV 贴图烘焙 → Qwen 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与平面蓝图。
+              <b>全自动精细 3D 重建</b>：三维空间几何与相机位姿恢复 → 开放词汇 3D 物体识别与实例聚类 → 完整 360° 物体网格建模与高清纹理烘焙 → 细粒度物体档案与价值分析 → 封闭建筑结构与平面布局生成。
             </div>
           </div>
 
@@ -359,8 +435,9 @@
           <summary>💡 拍出高质量 3D 场景图鉴的小贴士（点击展开）</summary>
           <ul>
             <li><b>缓慢平稳移动</b>：不要原地猛甩镜头，建议沿弧线或绕房间慢走，让每个物体从至少 2–3 个角度入镜。</li>
-            <li><b>时长控制在 15–60 秒</b>：太短视角覆盖不全，太长上传耗时；1080p 30fps 效果和速度最均衡。</li>
-            <li><b>正面特写有助于 OCR</b>：希望识别饮料品牌、书名或文字时，镜头在正面稍微停顿 0.5–1 秒即可。</li>
+            <li><b>推荐拍摄规格</b>：1080p 30fps 画质与上传速度最均衡，保持光线充足、避免大面积纯白墙面单调平移。</li>
+            <li><b>大空间建议走闭环</b>：拍摄较大房间或多区域时，尽量回到起点附近或交叉经过公共区域，有助于自动闭环校正、减少长距离漂移。</li>
+            <li><b>正面特写有助于文字识别</b>：希望识别饮料品牌、书名或标签文字时，镜头在正面稍微停顿 0.5–1 秒即可。</li>
           </ul>
         </details>
 
@@ -413,13 +490,24 @@
   <div class="toast hidden" id="toast"></div>
 
   <script>
-    const CHUNK_SIZE = 12 * 1024 * 1024; // 12 MB chunks (safe under Cloudflare 100 MB cap)
+    const CHUNK_SIZE = 12 * 1024 * 1024; // 12 MB chunks (safe under proxy limits)
+    const TOKENS_STORAGE_KEY = 'scenedex_my_job_tokens';
     let selectedFile = null;
     let sceneType = 'indoor';
-    let maxUploadMb = 500;
+    let maxUploadMb = 0; // 0 = unlimited
     let requiresAccessCode = false;
+    let isPublicMode = false;
+    let retentionHours = 0;
     let expandedLogs = new Set();
     let isUploading = false;
+
+    const queueBoardCard = document.getElementById('queue-board-card');
+    const queuePolicySub = document.getElementById('queue-policy-sub');
+    const queueBadgePill = document.getElementById('queue-badge-pill');
+    const queueStatsEl = document.getElementById('queue-stats');
+    const gpuChipsEl = document.getElementById('gpu-chips');
+    const publicPrivacyNote = document.getElementById('public-privacy-note');
+    const dzHintEl = document.getElementById('dz-hint');
 
     const dropzone = document.getElementById('dropzone');
     const videoInput = document.getElementById('video-input');
@@ -455,9 +543,102 @@
       return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     }
 
-    function getAuthHeaders() {
+    function loadMyTokensMap() {
+      try {
+        const raw = localStorage.getItem(TOKENS_STORAGE_KEY);
+        const obj = raw ? JSON.parse(raw) : {};
+        return (obj && typeof obj === 'object') ? obj : {};
+      } catch (_) {
+        return {};
+      }
+    }
+
+    function saveJobToken(jobId, token) {
+      if (!jobId || !token) return;
+      const map = loadMyTokensMap();
+      map[jobId] = token;
+      try { localStorage.setItem(TOKENS_STORAGE_KEY, JSON.stringify(map)); } catch (_) {}
+    }
+
+    function removeJobToken(jobId) {
+      const map = loadMyTokensMap();
+      if (jobId in map) {
+        delete map[jobId];
+        try { localStorage.setItem(TOKENS_STORAGE_KEY, JSON.stringify(map)); } catch (_) {}
+      }
+    }
+
+    function getAllMyTokensList() {
+      return Object.values(loadMyTokensMap()).filter(Boolean);
+    }
+
+    function getTokenForJob(jobId) {
+      return loadMyTokensMap()[jobId] || '';
+    }
+
+    function getAuthHeaders(jobId = '') {
+      const h = {};
       const code = (accessCodeInput.value || localStorage.getItem('scenedex_access_code') || '').trim();
-      return code ? { 'X-Access-Code': code } : {};
+      if (code) h['X-Access-Code'] = code;
+      if (jobId) {
+        const tok = getTokenForJob(jobId);
+        if (tok) h['X-Job-Token'] = tok;
+      }
+      const allToks = getAllMyTokensList();
+      if (allToks.length > 0) h['X-Job-Tokens'] = allToks.join(',');
+      return h;
+    }
+
+    function renderQueueBoard(q) {
+      if (!q || !queueBoardCard) return;
+      queueBoardCard.classList.remove('hidden');
+      const gp = q.gpu_pool || null;
+      const maxQ = Number(q.max_queue_size || 0);
+      const active = Number(q.active_count || 0);
+      const running = Number(q.running_count || 0);
+      const queued = Number(q.queued_count || 0);
+      const isFull = maxQ > 0 && active >= maxQ;
+      const avail = q.availability || (isFull ? 'full' : (gp && gp.idle > 0 ? 'ready' : 'busy'));
+
+      if (queueBadgePill) {
+        if (avail === 'full') {
+          queueBadgePill.className = 'pill failed';
+          queueBadgePill.textContent = `队列已满 (${active}/${maxQ})`;
+        } else if (avail === 'ready') {
+          queueBadgePill.className = 'pill done';
+          queueBadgePill.textContent = '当前空闲 · 可立即开始';
+        } else {
+          queueBadgePill.className = 'pill queued';
+          queueBadgePill.textContent = '算力繁忙 · 新任务自动排队';
+        }
+      }
+
+      if (queueStatsEl) {
+        const capStr = maxQ > 0 ? `${active} / ${maxQ}` : `${active}`;
+        const capCls = isFull ? 'full' : (queued > 0 ? 'warn' : 'ok');
+        const limStr = maxUploadMb > 0 ? `${maxUploadMb} MB` : '不限';
+        queueStatsEl.innerHTML = `
+          <div class="q-stat"><div class="qlbl">正在重建</div><div class="qval">${running} 条</div></div>
+          <div class="q-stat"><div class="qlbl">排队等待中</div><div class="qval ${queued > 0 ? 'warn' : 'ok'}">${queued} 条</div></div>
+          <div class="q-stat"><div class="qlbl">队列总占用</div><div class="qval ${capCls}">${capStr}</div></div>
+          <div class="q-stat"><div class="qlbl">单视频大小上限</div><div class="qval">${limStr}</div></div>
+        `;
+      }
+
+      if (gpuChipsEl) {
+        if (!isPublicMode && gp && Array.isArray(gp.gpus) && gp.gpus.length > 0) {
+          const statusZh = { idle: '空闲', assigned: '重建中', busy: '占用中' };
+          gpuChipsEl.classList.remove('hidden');
+          gpuChipsEl.innerHTML = gp.gpus.map(g => {
+            const usedGb = (Number(g.memory_used_mib || 0) / 1024).toFixed(1);
+            const totGb = (Number(g.memory_total_mib || 0) / 1024).toFixed(0);
+            return `<span class="gpu-chip ${escapeHtml(g.status)}"><span class="gdot"></span>GPU ${g.gpu_id} · ${statusZh[g.status] || g.status} (${usedGb}/${totGb}G)</span>`;
+          }).join('');
+        } else {
+          gpuChipsEl.classList.add('hidden');
+          gpuChipsEl.innerHTML = '';
+        }
+      }
     }
 
     function setSelectedFile(file) {
@@ -468,7 +649,7 @@
         btnSubmit.disabled = true;
         return;
       }
-      if (file.size > maxUploadMb * 1024 * 1024) {
+      if (maxUploadMb > 0 && file.size > maxUploadMb * 1024 * 1024) {
         showToast(`视频超过上限 (${maxUploadMb} MB)，请裁剪后重试`, true);
         return;
       }
@@ -547,6 +728,9 @@
         if (!createResp.ok) throw new Error(created.error || `创建任务失败 (HTTP ${createResp.status})`);
 
         const jobId = created.job.job_id;
+        if (created.job.owner_token) {
+          saveJobToken(jobId, created.job.owner_token);
+        }
         const total = selectedFile.size;
         const t0 = performance.now();
         let offset = 0;
@@ -557,7 +741,7 @@
           await uploadChunkWithRetry(
             `/api/jobs/${encodeURIComponent(jobId)}/chunk?offset=${offset}`,
             slice,
-            { 'Content-Type': 'application/octet-stream', ...getAuthHeaders() },
+            { 'Content-Type': 'application/octet-stream', ...getAuthHeaders(jobId) },
           );
           offset = end;
           const pct = Math.min(99, Math.round((offset / total) * 100));
@@ -568,10 +752,10 @@
           uploadStatusText.textContent = `正在上传：${formatMB(offset)} / ${formatMB(total)} (${speed} MB/s)`;
         }
 
-        uploadStatusText.textContent = '上传完成，正在提交到 GPU 队列...';
+        uploadStatusText.textContent = '上传完成，正在校验视频并加入重建队列...';
         const finResp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/finalize`, {
           method: 'POST',
-          headers: { ...getAuthHeaders() },
+          headers: { ...getAuthHeaders(jobId) },
         });
         const finData = await finResp.json();
         if (!finResp.ok) throw new Error(finData.error || '提交任务失败');
@@ -579,7 +763,7 @@
         uploadFill.style.width = '100%';
         uploadFill.classList.add('done');
         uploadPctText.textContent = '100%';
-        uploadStatusText.textContent = '已进入后台 GPU 自动重建队列！可在下方实时查看进度';
+        uploadStatusText.textContent = '已进入后台自动重建队列！可在下方实时查看进度';
         showToast('视频上传成功，已开始自动 3D 重建！');
 
         videoInput.value = '';
@@ -598,7 +782,7 @@
 
     const STATUS_LABELS = {
       uploading: '上传中',
-      queued: '排队等待 GPU',
+      queued: '排队等待中',
       running: '正在重建',
       done: '重建完成',
       failed: '失败 / 中断',
@@ -607,7 +791,7 @@
 
     async function fetchLogInto(jobId, preEl) {
       try {
-        const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: getAuthHeaders(jobId) });
         if (!resp.ok) return;
         const j = await resp.json();
         preEl.textContent = j.log_tail || '（暂无日志输出）';
@@ -617,18 +801,25 @@
 
     function renderJobs(jobs) {
       if (!jobs || jobs.length === 0) {
-        jobListEl.innerHTML = '<div class="empty">还没有上传任务，快拍一段 20–40 秒的视频上传试试吧！</div>';
+        const emptyMsg = isPublicMode
+          ? '你在本浏览器还没有提交过任务（隐私隔离模式下他人任务互不可见），快选一段视频上传试试吧！'
+          : '还没有上传任务，快拍一段 20–40 秒的视频上传试试吧！';
+        jobListEl.innerHTML = `<div class="empty">${emptyMsg}</div>`;
         return;
       }
       jobListEl.innerHTML = '';
       for (const j of jobs) {
+        if (j.owner_token) saveJobToken(j.job_id, j.owner_token);
         const item = document.createElement('div');
         item.className = 'job-item';
-        const stText = j.status === 'running' && j.gpu_id != null
-          ? `正在重建 · GPU ${j.gpu_id}`
-          : (STATUS_LABELS[j.status] || j.status);
+        let stText = STATUS_LABELS[j.status] || j.status;
+        if (j.status === 'running' && !isPublicMode && j.gpu_id != null) {
+          stText = `正在重建 · GPU ${j.gpu_id}`;
+        } else if (j.status === 'queued' && j.queue_position) {
+          stText = `排队第 ${j.queue_position} 位`;
+        }
         const typeTxt = TYPE_LABELS[j.scene_type] || j.scene_type;
-        const modeTxt = '统一精细建图';
+        const modeTxt = '自动精细 3D 重建';
         const sizeTxt = j.file_size ? formatMB(j.file_size) : '—';
         const fillCls = j.status === 'done' ? 'done' : (j.status === 'failed' ? 'failed' : '');
         const pct = Math.max(0, Math.min(100, Number(j.progress || 0)));
@@ -657,9 +848,10 @@
           </div>
           <div class="job-actions">
             ${j.viewer_url ? `<a class="btn-sm open" href="${escapeHtml(j.viewer_url)}">进入 3D 场景图鉴 →</a>` : ''}
-            ${j.viewer_url ? `<button type="button" class="btn-sm" data-copy="${escapeHtml(j.viewer_url)}">复制链接</button>` : ''}
+            ${j.bundle_url ? `<a class="btn-sm" href="${escapeHtml(j.bundle_url)}" download>下载地图包 (.zip)</a>` : ''}
+            ${j.viewer_url ? `<button type="button" class="btn-sm" data-copy="${escapeHtml(j.viewer_url)}">${isPublicMode ? '复制私密链接' : '复制链接'}</button>` : ''}
             ${j.status === 'failed' ? `<button type="button" class="btn-sm" data-retry="${escapeHtml(j.job_id)}">重试</button>` : ''}
-            <button type="button" class="btn-sm" data-log="${escapeHtml(j.job_id)}">${expandedLogs.has(j.job_id) ? '收起日志' : '查看日志'}</button>
+            ${!isPublicMode ? `<button type="button" class="btn-sm" data-log="${escapeHtml(j.job_id)}">${expandedLogs.has(j.job_id) ? '收起日志' : '查看日志'}</button>` : ''}
             <button type="button" class="btn-sm danger" data-del="${escapeHtml(j.job_id)}">删除</button>
           </div>
           <pre class="log-box ${expandedLogs.has(j.job_id) ? '' : 'hidden'}" id="log-${escapeHtml(j.job_id)}">正在读取日志...</pre>
@@ -673,7 +865,8 @@
         });
         item.querySelectorAll('[data-retry]').forEach(btn => {
           btn.addEventListener('click', async () => {
-            const r = await fetch(`/api/jobs/${encodeURIComponent(btn.dataset.retry)}/retry`, { method: 'POST', headers: getAuthHeaders() });
+            const jid = btn.dataset.retry;
+            const r = await fetch(`/api/jobs/${encodeURIComponent(jid)}/retry`, { method: 'POST', headers: getAuthHeaders(jid) });
             if (r.ok) { showToast('已重新排队运行'); refreshJobs(); }
             else { const e = await r.json().catch(() => ({})); showToast(e.error || '重试失败', true); }
           });
@@ -681,8 +874,9 @@
         item.querySelectorAll('[data-del]').forEach(btn => {
           btn.addEventListener('click', async () => {
             if (!window.confirm('确定删除该任务及其重建产物吗？')) return;
-            const r = await fetch(`/api/jobs/${encodeURIComponent(btn.dataset.del)}`, { method: 'DELETE', headers: getAuthHeaders() });
-            if (r.ok) { showToast('已删除任务'); refreshJobs(); refreshScenes(); }
+            const jid = btn.dataset.del;
+            const r = await fetch(`/api/jobs/${encodeURIComponent(jid)}`, { method: 'DELETE', headers: getAuthHeaders(jid) });
+            if (r.ok) { removeJobToken(jid); showToast('已删除任务'); refreshJobs(); refreshScenes(); }
             else { const e = await r.json().catch(() => ({})); showToast(e.error || '删除失败', true); }
           });
         });
@@ -714,9 +908,10 @@
     let lastDoneCount = -1;
     async function refreshJobs() {
       try {
-        const resp = await fetch('/api/jobs');
+        const resp = await fetch('/api/jobs', { headers: getAuthHeaders() });
         if (!resp.ok) return;
         const data = await resp.json();
+        if (data.queue) renderQueueBoard(data.queue);
         const jobs = data.jobs || [];
         renderJobs(jobs);
         const doneCount = jobs.filter(j => j.status === 'done').length;
@@ -729,7 +924,7 @@
 
     async function refreshScenes() {
       try {
-        const resp = await fetch('/api/scenes');
+        const resp = await fetch('/api/scenes', { headers: getAuthHeaders() });
         if (!resp.ok) return;
         const data = await resp.json();
         const scenes = data.scenes || [];
@@ -741,7 +936,8 @@
         for (const s of scenes) {
           const a = document.createElement('a');
           a.className = 'scene-card';
-          a.href = `/?scene=${encodeURIComponent(s.scene_id)}`;
+          const tokSuffix = s.owner_token ? `&token=${encodeURIComponent(s.owner_token)}` : '';
+          a.href = `/?scene=${encodeURIComponent(s.scene_id)}${tokSuffix}`;
           a.innerHTML = `
             <div class="stitle">${escapeHtml(s.label)}</div>
             <div class="smeta">场景 ID：${escapeHtml(s.scene_id)} · ${s.has_source_video ? '含原视频联动' : '纯 3D 图鉴'}</div>
@@ -756,11 +952,38 @@
       if (savedCode) accessCodeInput.value = savedCode;
       try {
         const cfg = await (await fetch('/api/config')).json();
-        maxUploadMb = cfg.max_upload_mb || 500;
+        maxUploadMb = Number(cfg.max_upload_mb || 0);
         requiresAccessCode = Boolean(cfg.requires_access_code);
+        isPublicMode = Boolean(cfg.public_mode);
+        retentionHours = Number(cfg.retention_hours || 0);
+        const limTxt = maxUploadMb > 0 ? `单视频上限 ${maxUploadMb} MB` : '无硬性体积上限';
         document.getElementById('upload-limit-sub').textContent =
-          `支持手机拍摄的 MP4 / MOV / WebM（上限 ${maxUploadMb} MB），自动矫正竖屏/横屏方向`;
+          `支持手机拍摄的 MP4 / MOV / WebM（${limTxt}），自动矫正竖屏/横屏方向`;
+        if (dzHintEl) {
+          dzHintEl.textContent = maxUploadMb > 0
+            ? `单视频文件大小上限 ${maxUploadMb} MB · 12 MB 自动分片上传 · 无需注册登录`
+            : '支持短片至整层楼长视频（自动分块重建 + 回环闭环）· 12 MB 分片上传';
+        }
         if (requiresAccessCode) accessCodeField.classList.remove('hidden');
+        if (isPublicMode && publicPrivacyNote) {
+          publicPrivacyNote.classList.remove('hidden');
+          if (retentionHours > 0) {
+            publicPrivacyNote.innerHTML = `🔒 <b>不记名隐私保护已开启</b>：无需注册登录，你上传的视频与重建结果仅持有本浏览器私密令牌可见，他人无法查看或删除你的任务。产物保留 <b>${retentionHours} 小时</b>后自动清理，请及时下载便携 <code>.zip</code> 地图包离线保存。`;
+          }
+        }
+        if (cfg.queue) {
+          renderQueueBoard(cfg.queue);
+          if (queuePolicySub) {
+            if (isPublicMode) {
+              queuePolicySub.textContent = `按上传顺序排队处理 · 队列上限 ${cfg.max_queue_size || '不限'} 条 · 无需注册登录`;
+            } else {
+              const gpusTxt = Array.isArray(cfg.allowed_gpus) && cfg.allowed_gpus.length > 0
+                ? `专用 GPU ${cfg.allowed_gpus.join(', ')}`
+                : '自动空闲 GPU';
+              queuePolicySub.textContent = `${gpusTxt} · 最多 ${cfg.max_concurrent_jobs || 1} 路并发 · 队列上限 ${cfg.max_queue_size || '不限'} 条`;
+            }
+          }
+        }
       } catch (_) {}
       await Promise.all([refreshJobs(), refreshScenes()]);
       setInterval(refreshJobs, 2500);

@@ -4,14 +4,20 @@ from __future__ import annotations
 
 from collections import Counter
 import hashlib
+import json
+import os
 from pathlib import Path
 import pickle
 import shutil
+import subprocess
+import sys
+import threading
 import time
 
 import numpy as np
 from rich.console import Console
 from rich.table import Table
+import torch
 import trimesh
 
 from scenedex.datasets.arkitscenes import ARKitScenesDataset
@@ -30,6 +36,127 @@ from scenedex.schema import CameraPoseRecord, SceneMap
 console = Console()
 
 
+def resolve_visible_gpu_tokens(device: str = "cuda") -> list[str]:
+    """Return physical GPU token strings visible to this process (respecting CUDA_VISIBLE_DEVICES)."""
+    if not str(device).startswith("cuda") or not torch.cuda.is_available():
+        return []
+    n_vis = int(torch.cuda.device_count())
+    if n_vis <= 0:
+        return []
+    env_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if env_vis:
+        tokens = [t.strip() for t in env_vis.split(",") if t.strip()]
+        if len(tokens) >= n_vis:
+            return tokens[:n_vis]
+    return [str(i) for i in range(n_vis)]
+
+
+def _extract_observations_multigpu(
+    dataset: BaseRGBDDataset,
+    kf_indices: list[int],
+    prompts: list[str],
+    *,
+    sam3_weights: str | Path,
+    dinov3_weights: str | Path,
+    sam3_score_thresh: float,
+    gpu_tokens: list[str],
+    shard_dir: Path,
+) -> tuple[list[Observation3D], int]:
+    """Shard SAM 3 + DINOv3 extraction across multiple GPUs in parallel subprocesses."""
+    repo_root = Path(__file__).resolve().parents[3]
+    shard_script = repo_root / "scripts" / "stage2_shard_obs.py"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = shard_dir / "stage2_manifest.json"
+
+    frame_entries = []
+    for idx in kf_indices:
+        f = dataset[idx]
+        frame_entries.append(
+            {
+                "frame_idx": int(idx),
+                "frame_id": str(f.frame_id),
+                "timestamp": float(f.timestamp),
+                "rgb_path": str(f.rgb_path.resolve()),
+                "depth_path": str(f.depth_path.resolve()) if f.depth_path else None,
+                "confidence_path": str(f.confidence_path.resolve()) if f.confidence_path else None,
+                "depth_scale": float(f.depth_scale),
+                "is_highres_depth": bool(f.is_highres_depth),
+                "intrinsics": {
+                    "width": int(f.intrinsics.width),
+                    "height": int(f.intrinsics.height),
+                    "fx": float(f.intrinsics.fx),
+                    "fy": float(f.intrinsics.fy),
+                    "cx": float(f.intrinsics.cx),
+                    "cy": float(f.intrinsics.cy),
+                },
+                "pose_c2w": f.pose_c2w.tolist(),
+            }
+        )
+    manifest_path.write_text(
+        json.dumps({"prompts": list(prompts), "frames": frame_entries}, indent=2),
+        encoding="utf-8",
+    )
+
+    num_shards = min(len(gpu_tokens), max(1, len(kf_indices) // 8))
+    procs: list[tuple[int, subprocess.Popen[str], Path]] = []
+    threads: list[threading.Thread] = []
+
+    def _pipe_logs(proc: subprocess.Popen[str], prefix: str) -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(f"[{prefix}] {line.rstrip()}", flush=True)
+
+    for s_idx in range(num_shards):
+        out_pkl = shard_dir / f"shard_{s_idx:02d}.pkl"
+        cmd = [
+            sys.executable,
+            str(shard_script),
+            "--manifest", str(manifest_path),
+            "--out-pkl", str(out_pkl),
+            "--sam3-weights", str(Path(sam3_weights).resolve()),
+            "--dinov3-weights", str(Path(dinov3_weights).resolve()),
+            "--score-thresh", str(sam3_score_thresh),
+            "--shard-idx", str(s_idx),
+            "--num-shards", str(num_shards),
+            "--device", "cuda",
+        ]
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = gpu_tokens[s_idx]
+        env["PYTHONUNBUFFERED"] = "1"
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        t = threading.Thread(target=_pipe_logs, args=(p, f"stage2_gpu{gpu_tokens[s_idx]}"), daemon=True)
+        t.start()
+        procs.append((s_idx, p, out_pkl))
+        threads.append(t)
+
+    rcs = [p.wait() for _, p, _ in procs]
+    for t in threads:
+        t.join(timeout=5.0)
+    if any(rc != 0 for rc in rcs):
+        raise RuntimeError(f"Stage 2 multi-GPU extraction shard failed (rcs={rcs})")
+
+    all_obs: list[Observation3D] = []
+    total_2d = 0
+    for _, _, pkl_p in procs:
+        part = pickle.loads(pkl_p.read_bytes())
+        total_2d += int(part.get("total_2d", 0))
+        all_obs.extend(part.get("observations", []))
+
+    all_obs.sort(key=lambda o: (o.frame_idx, -o.score))
+    for new_id, ob in enumerate(all_obs):
+        ob.obs_id = new_id
+    shutil.rmtree(shard_dir, ignore_errors=True)
+    return all_obs, total_2d
+
+
 def run_stage2_pipeline(
     dataset: BaseRGBDDataset,
     out_dir: str | Path,
@@ -46,6 +173,7 @@ def run_stage2_pipeline(
     min_views: int = 2,
     geo_radius: float = 0.065,
     obs_cache_dir: str | Path | None = ".cache/stage2_obs",
+    allow_multigpu: bool = True,
 ) -> SceneMap:
     """Execute Stage 2 multi-view open-vocabulary instance discovery, clustering, and 3D export."""
     t0 = time.time()
@@ -70,7 +198,13 @@ def run_stage2_pipeline(
         for idx in raw_kf_indices:
             lo = max(0, idx - half)
             hi = min(len(dataset), idx + half + 1)
-            best_i = max(range(lo, hi), key=lambda k: compute_sharpness(dataset[k].load_rgb()))
+            # Keep same RGB stream inside mixed wide+vga_wide windows so resolution differences
+            # in Laplacian variance never swap an HD wide frame for an adjacent VGA frame.
+            anchor_stream = (dataset[idx].metadata or {}).get("rgb_stream")
+            cands = [k for k in range(lo, hi) if (dataset[k].metadata or {}).get("rgb_stream") == anchor_stream]
+            if not cands:
+                cands = list(range(lo, hi))
+            best_i = max(cands, key=lambda k: compute_sharpness(dataset[k].load_rgb()))
             if best_i not in used:
                 kf_indices.append(best_i)
                 used.add(best_i)
@@ -111,58 +245,74 @@ def run_stage2_pipeline(
             )
 
     if not observations:
-        t_load = time.time()
-        segmenter = SAM3Segmenter(
-            weights_dir=sam3_weights,
-            device=device,
-            score_threshold=sam3_score_thresh,
-        )
-        encoder = DINOv3Encoder(
-            weights_dir=dinov3_weights,
-            device=device,
-        )
-        console.print(f"[green]Loaded SAM 3 + DINOv3 in {time.time() - t_load:.1f}s[/green]")
-
-        obs_counter = 0
+        gpu_tokens = resolve_visible_gpu_tokens(device) if allow_multigpu else []
         t_seg = time.time()
-
-        for step_i, kf_idx in enumerate(kf_indices):
-            frame = dataset[kf_idx]
-            rgb = frame.load_rgb()
-            depth_m = frame.load_depth_m(match_rgb_size=False, min_confidence=1)
-            if depth_m is None:
-                continue
-            sharp = compute_sharpness(rgb)
-
-            dets = segmenter.segment_image(
-                rgb, prompts=prompts, frame_idx=kf_idx, frame_id=frame.frame_id
+        if len(gpu_tokens) > 1 and len(kf_indices) >= len(gpu_tokens) * 10:
+            console.print(
+                f"[bold cyan][Stage 2][/bold cyan] Sharding {len(kf_indices)} keyframes across "
+                f"{len(gpu_tokens)} GPUs ({','.join(gpu_tokens)})..."
             )
-            total_2d += len(dets)
-            if not dets:
-                continue
+            observations, total_2d = _extract_observations_multigpu(
+                dataset,
+                kf_indices,
+                list(prompts),
+                sam3_weights=sam3_weights,
+                dinov3_weights=dinov3_weights,
+                sam3_score_thresh=sam3_score_thresh,
+                gpu_tokens=gpu_tokens,
+                shard_dir=out_path / "_stage2_shards",
+            )
+        else:
+            t_load = time.time()
+            segmenter = SAM3Segmenter(
+                weights_dir=sam3_weights,
+                device=device,
+                score_threshold=sam3_score_thresh,
+            )
+            encoder = DINOv3Encoder(
+                weights_dir=dinov3_weights,
+                device=device,
+            )
+            console.print(f"[green]Loaded SAM 3 + DINOv3 in {time.time() - t_load:.1f}s[/green]")
 
-            feats = encoder.encode_detections(rgb, dets)
-            lifted_here = 0
-            for det, feat in zip(dets, feats):
-                obs = lift_detection_to_3d(
-                    obs_id=obs_counter,
-                    det=det,
-                    dino_feat=feat,
-                    frame=frame,
-                    rgb_u8=rgb,
-                    depth_m=depth_m,
-                    sharpness=sharp,
-                )
-                if obs is not None:
-                    observations.append(obs)
-                    obs_counter += 1
-                    lifted_here += 1
+            obs_counter = 0
+            for step_i, kf_idx in enumerate(kf_indices):
+                frame = dataset[kf_idx]
+                rgb = frame.load_rgb()
+                depth_m = frame.load_depth_m(match_rgb_size=False, min_confidence=1)
+                if depth_m is None:
+                    continue
+                sharp = compute_sharpness(rgb)
 
-            if (step_i + 1) % 5 == 0 or (step_i + 1) == len(kf_indices):
-                console.print(
-                    f"  Keyframe {step_i + 1:2d}/{len(kf_indices)} (id={frame.frame_id}): "
-                    f"{len(dets)} 2D masks -> {lifted_here} 3D obs (cum={len(observations)})"
+                dets = segmenter.segment_image(
+                    rgb, prompts=prompts, frame_idx=kf_idx, frame_id=frame.frame_id
                 )
+                total_2d += len(dets)
+                if not dets:
+                    continue
+
+                feats = encoder.encode_detections(rgb, dets)
+                lifted_here = 0
+                for det, feat in zip(dets, feats):
+                    obs = lift_detection_to_3d(
+                        obs_id=obs_counter,
+                        det=det,
+                        dino_feat=feat,
+                        frame=frame,
+                        rgb_u8=rgb,
+                        depth_m=depth_m,
+                        sharpness=sharp,
+                    )
+                    if obs is not None:
+                        observations.append(obs)
+                        obs_counter += 1
+                        lifted_here += 1
+
+                if (step_i + 1) % 5 == 0 or (step_i + 1) == len(kf_indices):
+                    console.print(
+                        f"  Keyframe {step_i + 1:2d}/{len(kf_indices)} (id={frame.frame_id}): "
+                        f"{len(dets)} 2D masks -> {lifted_here} 3D obs (cum={len(observations)})"
+                    )
 
         console.print(
             f"[cyan]2D->3D lifting complete in {time.time() - t_seg:.1f}s: "

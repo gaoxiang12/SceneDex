@@ -44,6 +44,10 @@ gen3d = [
     "addict>=2.4",
     "torchdiffeq>=0.2",
     "dataclasses-json>=0.6",
+    "typeguard>=4.0",
+    "pytorch-lightning>=2.4",
+    "lightning-utilities>=0.11",
+    "torchmetrics>=1.4",
 ]
 tsdf = [
     "open3d>=0.18",

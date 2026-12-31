@@ -10,6 +10,8 @@ from scenedex.pipeline.instance_clustering import (
     Observation3D,
     cluster_observations_3d,
     fit_gravity_aligned_obb,
+    keep_largest_spatial_component,
+    split_significant_spatial_components,
 )
 from scenedex.viz.ar_video import _clip_segment_near_plane, _resolve_label_rect
 
@@ -141,3 +143,70 @@ def test_robust_obb_ignores_outlier_tail_and_carves_glass_floor_bleed() -> None:
     assert 0.50 < dx < 0.72
     assert 0.38 < dy < 0.55
     assert 0.24 < dz < 0.36
+
+
+def test_split_significant_spatial_components_preserves_t_shaped_desks_and_merges_occluded_halves() -> None:
+    # 1. T-shaped pushed-together desk island: NW desk + central peninsula separated by a 0.26m occluder seam,
+    #    plus tiny distant background bleed 1.5m away.
+    nw_desk = _make_box_points((-0.85, 1.70, 0.78), (1.20, 0.90, 0.08), 700, seed=101)
+    central_desk = _make_box_points((0.20, 0.45, 0.78), (1.50, 1.05, 0.08), 550, seed=102)
+    debris = _make_box_points((2.80, -1.50, 0.78), (0.15, 0.15, 0.08), 35, seed=103)
+    pts = np.vstack([nw_desk, central_desk, debris])
+    cols = np.full((len(pts), 3), 230, dtype=np.uint8)
+
+    comps = split_significant_spatial_components(
+        pts, cols, radius=0.09, min_points=180, min_ratio=0.15, merge_gap=0.22, min_split_span_m=0.45
+    )
+    assert len(comps) == 2
+    sizes = sorted(len(c[0]) for c in comps)
+    assert sizes[0] >= 500 and sizes[1] >= 650
+
+    # 2. Single rectangular desk sliced in half by a 0.14m monitor base -> must re-merge into ONE desk!
+    left_half = _make_box_points((-0.42, 0.0, 0.78), (0.70, 0.80, 0.06), 350, seed=104)
+    right_half = _make_box_points((0.42, 0.0, 0.78), (0.70, 0.80, 0.06), 350, seed=105)
+    pts2 = np.vstack([left_half, right_half])
+    cols2 = np.full((len(pts2), 3), 230, dtype=np.uint8)
+    comps2 = split_significant_spatial_components(
+        pts2, cols2, radius=0.08, min_points=150, min_ratio=0.15, merge_gap=0.22, min_split_span_m=0.45
+    )
+    assert len(comps2) == 1 and len(comps2[0][0]) >= 650
+
+    # 3. keep_largest_spatial_component retains nearby secondary part (e.g. occluded half) but drops distant bleed
+    kept_pts, _ = keep_largest_spatial_component(
+        np.vstack([left_half, right_half, debris]),
+        np.full((len(left_half) + len(right_half) + len(debris), 3), 230, dtype=np.uint8),
+        radius=0.10,
+        min_ratio=0.15,
+        max_secondary_gap=0.28,
+    )
+    assert len(kept_pts) >= len(left_half) + len(right_half) - 5
+    assert float(kept_pts[:, 0].max()) < 1.2  # distant debris at x=2.8 dropped
+
+
+def test_cluster_observations_splits_bridged_multi_desk_island() -> None:
+    rng = np.random.default_rng(123)
+    feat = rng.standard_normal(64)
+
+    # Two distinct desks observed across multiple frames plus one noisy wide frame bridging them
+    nw_1 = _make_box_points((-0.85, 1.75, 0.78), (1.10, 0.80, 0.06), 450, seed=201)
+    nw_2 = _make_box_points((-0.84, 1.74, 0.78), (1.10, 0.80, 0.06), 450, seed=202)
+    nw_3 = _make_box_points((-0.86, 1.76, 0.78), (1.10, 0.80, 0.06), 450, seed=203)
+    cen_1 = _make_box_points((0.25, 0.45, 0.78), (1.40, 0.95, 0.06), 420, seed=204)
+    cen_2 = _make_box_points((0.24, 0.46, 0.78), (1.40, 0.95, 0.06), 420, seed=205)
+    cen_3 = _make_box_points((0.26, 0.44, 0.78), (1.40, 0.95, 0.06), 420, seed=206)
+    bridge = np.vstack([nw_1[::2], cen_1[::2]])
+
+    obs = [
+        _make_obs(0, 0, "desk", nw_1, feat),
+        _make_obs(1, 1, "desk", nw_2, feat),
+        _make_obs(2, 2, "desk", nw_3, feat),
+        _make_obs(3, 3, "desk", bridge, feat),
+        _make_obs(4, 4, "desk", cen_1, feat),
+        _make_obs(5, 5, "desk", cen_2, feat),
+        _make_obs(6, 6, "desk", cen_3, feat),
+    ]
+    clusters = cluster_observations_3d(obs, min_views=2, min_points=100)
+    desk_clusters = [c for c in clusters if c.primary_label() == "desk"]
+    assert len(desk_clusters) == 2
+    y_centers = sorted(float(c.points_w[:, 1].mean()) for c in desk_clusters)
+    assert y_centers[0] < 0.70 and y_centers[1] > 1.45

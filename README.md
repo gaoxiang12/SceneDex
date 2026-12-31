@@ -48,15 +48,16 @@ SceneDex 将真实室内环境解耦为 4 个统一在世界坐标系（重力�
 
 ## SceneDex 用到的模型
 
-SceneDex 采用模块化多阶段离线流水线，各阶段核心模型与职责如下（模型权重统一存放在 `playground/Pretrained/`）：
+SceneDex 默认采用统一线性 **Stage 1 → Stage 6** 离线建图流水线，各阶段核心模型与职责如下（模型权重统一存放在 `playground/Pretrained/`）：
 
 | 流水线阶段 | 核心模型 / 工具 | 主要职责 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Stage 1 · 几何重建与位姿** | **COLMAP (`pycolmap`)** / **3DGS (`gsplat`)** / RGB-D 融合；纯 RGB 拓展：**`facebook/map-anything-apache`**、**`depth-anything/DA3-LARGE-1.1`** | 相机位姿估计、全局 BA、稠密点云与 3DGS 重建 | RGB-D 场景支持直接融合或 COLMAP+3DGS 精修；纯视频场景自动走 SfM / 视觉几何重建 |
-| **Stage 2 · 开放词汇分割与 3D 聚类** | **`SAM 3`** + **`DINOv3`**（`facebook/dinov3-vitl16-pretrain-lvd1689m`） | 开放词汇 2D 实例检测分割、跨帧视频跟踪与跨视角外观特征提取，聚合并去重 3D 物体实例 | 无需固定闭集词表，支持 `--extra-prompts` / `--prompts` 自由扩展目标类别 |
-| **Stage 3 · 细粒度物体图鉴建档** | **`Qwen/Qwen4-35B-A3B-FP8`** | 基于每个 3D 实例的上下文高亮图 + 多视角最清晰特写图 + 3D 物理尺寸与邻近物体提示，生成结构化中英文物体档案（品牌/OCR/材质/内容物/状态） | 全流水线统一走 Qwen4：自动托管单卡 `.venv-qwen4/bin/vllm` 并发推理（推理完毕自动释放显存），也支持 `--api-base` 复用常驻 vLLM / SGLang 服务 |
-| **Stage 4 · Model-Free 3D 网格与 6DoF 精定位** | **`Hunyuan3D-2.1`** / **`microsoft/TRELLIS.2-4B`** + **`Metric6D`** + **`google/siglip2-so400m-patch16-naflex`** | 由最佳视角 RGBA 抠图生成完整水密 3D 网格，经 Metric6D 零样本多视角 6DoF 位姿与公制尺度校准，并通过 SigLIP 2 五门控自动 QA 过滤误检 | 无需预先扫描或提供物体 CAD 模型；Metric6D 支持透明、反光等困难物体 |
-| **Stage 5 · 建筑结构与大件布局解析** | **`manycore-research/SpatialLM1.1-Llama-1B`** + 曼哈顿正交平面拟合 | 从融合点云解析墙体、门、窗、天花板、嵌入式立面与大件家具布局，提取地面矢量线并导出一体化 `scene_stage5_complete.glb` 与 CAD 平面蓝图 | 内置纯 PyTorch 兼容垫片，无需复杂编译依赖即可推理 |
+| **Stage 1 · 几何重建与建筑壳体** | **DA3-LARGE-1.1**（纯视频）/ RGB-D 融合 + **`manycore-research/SpatialLM1.1-Llama-1B`** | 相机位姿估计、稠密点云融合，并提前解析正交墙体、地面、天花板与门窗建筑壳体 | 所有输入源统一输出世界坐标系（`+Z` 朝上）稠密点云与已验证房间壳体 |
+| **Stage 2 · 开放词汇初检与图包抽取** | **`SAM 3`** + **`DINOv3`**（`facebook/dinov3-vitl16-pretrain-lvd1689m`） | 开放词汇 2D 实例分割、跨视角 3D 实例聚类，并抽取每实例多视角掩码与上下文图包 | 无需固定闭集词表，支持 `--extra-prompts` 自由扩展类别 |
+| **Stage 3 · 前置 Qwen4 定类、关系补检与空间推理** | **`Qwen/Qwen4-35B-A3B-FP8`** + 定向 **`SAM 3`** | ① 叠加 SAM 3 掩码轮廓逐物权威定类、过滤背景假阳性并提取 `supported_by_category` 支撑关系；② 三重门控（语义支撑 + 3D 悬空 + 下方点云）触发定向 SAM 3 补检/增强缺失支撑家具；③ 结合房间壳体执行同物合并与非模态靠墙补全 | 在进入 3D 生成前即修正错类、清理噪点并补齐漏检主家具，直接赋能 Stage 4 脚手架与定位 |
+| **Stage 4 · 3D 精模重建、6DoF 定位与外观烘焙** | **Hybrid-A**（`Hunyuan3D-Omni` bbox/脚手架 + `TripoSG` 回退）+ **`Metric6D`** + **`SigLIP 2`** | 携带 Stage 3 权威类别与非模态/脚手架先验生成 360° 完整水密 3D 网格，经 Metric6D 多视角公制 6DoF 校准、SigLIP 2 五门控 QA 与外观/HD UV 烘焙 | 无需预先准备 CAD 模型，自动共享同款家具原型 |
+| **Stage 5 · 场景组装、内置构件与资产估价** | **SpatialLM 1.1** 内置构件补全 + **`Qwen4-35B-A3B-FP8`** | 组装墙体、门窗、嵌入式柜体与全部 3D 精模，导出 `scene_stage5_complete.glb` / 2D 平面蓝图 / 3D 总览，并执行 3D 尺寸约束整屋资产估价 | 复用 Stage 1 预计算建筑壳体，与 Stage 6 共享同一次热启动 Qwen4 服务 |
+| **Stage 6 · 全场景 3D 质检（自识别 + 重叠碰撞）** | **`Qwen/Qwen4-35B-A3B-FP8`** + 3D 实心体素求交 | **6a** 零标签泄漏 6 视角（纹理 + 灰模）盲测自识别与结构常识验收，拦截残缺碎片；**6b** 精确 3D 体素重叠与穿插碰撞仲裁（保留合理收纳/搁置白名单），拦截后自动同步重建全套产物 | 默认开启，所有结果留档 `stage6_qc_report.json` 与可视化汇总图卡 |
 
 ---
 
@@ -258,14 +259,14 @@ uv run python scripts/serve_map_viewer.py \
 
 - 在手机或电脑浏览器打开 **`http://localhost:8090/upload`**（或在 3D 工作室顶栏点击 **「上传视频」**）；
 - 选择手机拍摄的扫描视频（支持 MP4 / MOV / WebM，自动矫正手机旋转方向，12 MB 分片上传，兼容 Cloudflare Tunnel 等反代限额）；
-- 选择场景类型（`室内房间` / `桌面物体` / `货架商品`），提交后后台自动分配空闲 GPU 运行**与 ARKitScenes 完全统一的精细建图流水线**（无快速简版、无孔洞 TSDF 网格）：**DA3-LARGE-1.1 深度与位姿 → SAM 3 + DINOv3 3D 聚类 → Hunyuan3D-2.1 完整 360° 精模 + Metric6D 6DoF → SigLIP 2 五门控 QA + 原生分辨率高清 UV 贴图烘焙 → Qwen4-35B-A3B-FP8 多模态语义建档 → SpatialLM 1.1 封闭建筑壳体与 2D 平面蓝图**；
+- 选择场景类型（`室内房间` / `桌面物体` / `货架商品`），提交后后台自动分配空闲 GPU 运行**与 ARKitScenes / Redwood / TUM 完全统一的默认线性 Stage 1–6 流水线**（无快速简版、无孔洞 TSDF 网格）：**Stage 1 DA3-LARGE-1.1 几何与 SpatialLM 建筑壳体 → Stage 2 SAM 3 + DINOv3 聚类与图包 → Stage 3 前置 Qwen4 掩码定类、关系补检与空间推理 → Stage 4 Hybrid-A 3D 精模 + Metric6D 6DoF + SigLIP 2 QA → Stage 5 场景组装与 3D 估价 → Stage 6 结构自识别与 3D 重叠碰撞质检**；
 - 建图完成后页面实时更新，点击 **「进入 3D 场景图鉴」** 即可直接漫游、联动查看原视频并在线编辑物体档案。
 - 若需公网对外开放，可追加 `--access-code <口令> --max-upload-mb 300 --gpu-ids 1 3` 限制访问与显存占用。
 
-#### 方式 B：命令行直接运行统一精细建图流水线（支持手机视频 / ARKitScenes / TUM RGB-D）
+#### 方式 B：命令行直接运行默认统一 Stage 1–6 流水线（支持手机视频 / ARKitScenes / Redwood / TUM / Replica / MuSHRoom）
 
 ```bash
-# 手机视频一键统一精细重建（与 ARKitScenes 共享同一套 Stage 2 → 4 → 3 → 5 流水线）
+# 手机视频一键运行默认线性 Stage 1 → 6 流水线
 uv run python scripts/run_pipeline.py \
   --input data/my_phone/your_scan.mp4 \
   --input-type phone_video \
@@ -273,7 +274,7 @@ uv run python scripts/run_pipeline.py \
   --title "客厅扫描" \
   --scene-type indoor
 
-# ARKitScenes 同样可直接走同一入口
+# ARKitScenes / Redwood / TUM RGB-D 同样直接走同一默认入口
 uv run python scripts/run_pipeline.py \
   --input data/arkitscenes/Validation/42446540 \
   --input-type arkitscenes \

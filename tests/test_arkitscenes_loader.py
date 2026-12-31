@@ -75,7 +75,16 @@ def test_viser_viewer_builds(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not SAMPLE_SCENE.exists(), reason="Sample scene 42446540 not downloaded")
 def test_arkitscenes_loader_and_geometry() -> None:
-    ds = ARKitScenesDataset(SAMPLE_SCENE)
+    # Default auto-stream merges sparse HD `wide` with gap-filling `vga_wide` so blind spots are eliminated
+    ds_auto = ARKitScenesDataset(SAMPLE_SCENE)
+    sum_auto = ds_auto.summary()
+    assert sum_auto["rgb_stream"] == "wide+vga_wide"
+    assert sum_auto["num_frames"] > 1500
+    assert sum_auto["num_highres_depth_frames"] == 138
+    assert sum_auto["rgb_resolution"] == "1920x1440+640x480"
+
+    # Explicit `rgb_stream="wide"` preserves exact 138 HD frames
+    ds = ARKitScenesDataset(SAMPLE_SCENE, rgb_stream="wide")
     summary = ds.summary()
     assert summary["num_frames"] == 138
     assert summary["rgb_resolution"] == "1920x1440"

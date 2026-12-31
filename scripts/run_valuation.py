@@ -10,6 +10,7 @@ import shutil
 import time
 from pathlib import Path
 
+from scenedex.pipeline.stage3_profiler import DEFAULT_QWEN4_MODEL_DIR, DEFAULT_QWEN4_MODEL_NAME, LocalQwen4Server
 from scenedex.pipeline.stage3_5_valuation import (
     OpenAIVLMObjectValuator,
     auto_discover_stage4_dir,
@@ -47,13 +48,19 @@ def main() -> None:
     parser.add_argument(
         "--api-base",
         type=str,
-        required=True,
-        help="Local OpenAI-compatible vLLM/SGLang API base URL (e.g. http://127.0.0.1:8123/v1).",
+        default="",
+        help="Optional standing OpenAI-compatible vLLM/SGLang API base URL (auto-launched via .venv-qwen4 if omitted).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=DEFAULT_QWEN4_MODEL_DIR,
+        help="Local Qwen4 checkpoint directory used when auto-launching local vLLM.",
     )
     parser.add_argument(
         "--api-model",
         type=str,
-        default="Qwen4-35B-A3B-FP8",
+        default=DEFAULT_QWEN4_MODEL_NAME,
         help="Served model name at --api-base.",
     )
     parser.add_argument(
@@ -110,108 +117,115 @@ def main() -> None:
     thumbs_dir.mkdir(parents=True, exist_ok=True)
 
     scene_context = build_scene_context_line(scene_map)
-    valuator = OpenAIVLMObjectValuator(
-        args.api_base,
-        args.api_model,
-        reasoning_effort=args.reasoning_effort,
-    )
-
     only_set = {s.strip() for s in args.only_ids.split(",") if s.strip()}
     targets = [o for o in scene_map.objects if not only_set or o.instance_id in only_set]
-
-    print(
-        f"[valuation] Scene={scene_map.scene_id} | objects={len(targets)}/{len(scene_map.objects)} | "
-        f"model={args.api_model} ({args.reasoning_effort}) | currency={args.currency} | "
-        f"stage4_dir={stage4_dir}",
-        flush=True,
-    )
 
     thumb_rel_map: dict[str, str] = {}
     t_start = time.perf_counter()
 
-    def _process_one(idx: int, obj) -> tuple[str, PriceEstimate]:
-        t0 = time.perf_counter()
-        iid = obj.instance_id
-        cache_p = per_obj_dir / f"{iid}.json"
+    with LocalQwen4Server(
+        api_base=args.api_base,
+        api_model=args.api_model,
+        model_dir=args.model_dir,
+        log_path=out_dir / "qwen4_vllm.log",
+    ) as (resolved_api_base, resolved_model):
+        valuator = OpenAIVLMObjectValuator(
+            resolved_api_base,
+            resolved_model,
+            reasoning_effort=args.reasoning_effort,
+        )
+        print(
+            f"[valuation] Scene={scene_map.scene_id} | objects={len(targets)}/{len(scene_map.objects)} | "
+            f"model={resolved_model} ({args.reasoning_effort}) | currency={args.currency} | "
+            f"stage4_dir={stage4_dir}",
+            flush=True,
+        )
 
-        imgs, thumb_src = collect_valuation_images(obj, map_dir, stage4_dir=stage4_dir, max_crops=args.max_crops)
-        if thumb_src is not None and thumb_src.is_file():
-            dst = thumbs_dir / f"{iid}.jpg"
-            if not dst.is_file():
-                shutil.copyfile(thumb_src, dst)
-            thumb_rel_map[iid] = f"thumbs/{iid}.jpg"
-        elif imgs:
-            dst = thumbs_dir / f"{iid}.jpg"
-            if not dst.is_file():
-                imgs[-1].convert("RGB").save(dst, quality=90)
-            thumb_rel_map[iid] = f"thumbs/{iid}.jpg"
+        def _process_one(idx: int, obj) -> tuple[str, PriceEstimate]:
+            t0 = time.perf_counter()
+            iid = obj.instance_id
+            cache_p = per_obj_dir / f"{iid}.json"
 
-        if not args.force and cache_p.is_file():
-            cached = json.loads(cache_p.read_text(encoding="utf-8"))
-            pe = PriceEstimate.model_validate(cached["price_estimate"])
-            if pe.replacement_median is not None or pe.pricing_tier == "non_retail_fixture":
+            imgs, thumb_src = collect_valuation_images(obj, map_dir, stage4_dir=stage4_dir, max_crops=args.max_crops)
+            if thumb_src is not None and thumb_src.is_file():
+                dst = thumbs_dir / f"{iid}.jpg"
+                if not dst.is_file():
+                    shutil.copyfile(thumb_src, dst)
+                thumb_rel_map[iid] = f"thumbs/{iid}.jpg"
+            elif imgs:
+                dst = thumbs_dir / f"{iid}.jpg"
+                if not dst.is_file():
+                    imgs[-1].convert("RGB").save(dst, quality=90)
+                thumb_rel_map[iid] = f"thumbs/{iid}.jpg"
+
+            if not args.force and cache_p.is_file():
+                cached = json.loads(cache_p.read_text(encoding="utf-8"))
+                pe = PriceEstimate.model_validate(cached["price_estimate"])
+                if pe.replacement_median is not None or pe.pricing_tier == "non_retail_fixture":
+                    return iid, pe
+
+            if is_architectural_fixture(obj):
+                pe = make_fixture_price_estimate(obj, currency=args.currency)
+                cache_p.write_text(
+                    json.dumps(
+                        {
+                            "instance_id": iid,
+                            "price_estimate": pe.model_dump(mode="json"),
+                            "elapsed_s": 0.0,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                print(f"[valuation] ({idx+1}/{len(targets)}) {iid}: [fixture fast-path]", flush=True)
                 return iid, pe
 
-        if is_architectural_fixture(obj):
-            pe = make_fixture_price_estimate(obj, currency=args.currency)
+            pe, parsed, raw_out = valuator.estimate_object(
+                obj,
+                imgs,
+                scene_context,
+                currency=args.currency,
+            )
+            elapsed = round(time.perf_counter() - t0, 2)
             cache_p.write_text(
                 json.dumps(
                     {
                         "instance_id": iid,
+                        "size_spec": derive_retail_size_spec(obj),
+                        "num_images": len(imgs),
                         "price_estimate": pe.model_dump(mode="json"),
-                        "elapsed_s": 0.0,
+                        "parsed_raw": parsed,
+                        "raw_output": raw_out,
+                        "elapsed_s": elapsed,
                     },
                     indent=2,
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
-            print(f"[valuation] ({idx+1}/{len(targets)}) {iid}: [fixture fast-path]", flush=True)
+            zh = str((obj.extra or {}).get("name_zh") or obj.profile.fine_grained_name)
+            print(
+                f"[valuation] ({idx+1}/{len(targets)}) {iid} ({zh}): "
+                f"{pe.currency} {pe.replacement_low}-{pe.replacement_high} (med={pe.replacement_median}) | "
+                f"tier={pe.pricing_tier} cls={pe.asset_class} brand={pe.brand_verified} conf={pe.confidence} ({elapsed:.1f}s)",
+                flush=True,
+            )
             return iid, pe
 
-        pe, parsed, raw_out = valuator.estimate_object(
-            obj,
-            imgs,
-            scene_context,
-            currency=args.currency,
-        )
-        elapsed = round(time.perf_counter() - t0, 2)
-        cache_p.write_text(
-            json.dumps(
-                {
-                    "instance_id": iid,
-                    "size_spec": derive_retail_size_spec(obj),
-                    "num_images": len(imgs),
-                    "price_estimate": pe.model_dump(mode="json"),
-                    "parsed_raw": parsed,
-                    "raw_output": raw_out,
-                    "elapsed_s": elapsed,
-                },
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        zh = str((obj.extra or {}).get("name_zh") or obj.profile.fine_grained_name)
-        print(
-            f"[valuation] ({idx+1}/{len(targets)}) {iid} ({zh}): "
-            f"{pe.currency} {pe.replacement_low}-{pe.replacement_high} (med={pe.replacement_median}) | "
-            f"tier={pe.pricing_tier} cls={pe.asset_class} brand={pe.brand_verified} conf={pe.confidence} ({elapsed:.1f}s)",
-            flush=True,
-        )
-        return iid, pe
-
-    results: dict[str, PriceEstimate] = {}
-    if args.workers > 1 and len(targets) > 1:
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futs = [pool.submit(_process_one, k, obj) for k, obj in enumerate(targets)]
-            for fut in as_completed(futs):
-                iid, pe = fut.result()
+        results: dict[str, PriceEstimate] = {}
+        if args.workers > 1 and len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                futs = [pool.submit(_process_one, k, obj) for k, obj in enumerate(targets)]
+                for fut in as_completed(futs):
+                    iid, pe = fut.result()
+                    results[iid] = pe
+        else:
+            for k, obj in enumerate(targets):
+                iid, pe = _process_one(k, obj)
                 results[iid] = pe
-    else:
-        for k, obj in enumerate(targets):
-            iid, pe = _process_one(k, obj)
-            results[iid] = pe
+
+        summary_model = resolved_model
 
     for obj in scene_map.objects:
         if obj.instance_id in results:
@@ -221,7 +235,7 @@ def main() -> None:
         scene_map,
         currency=args.currency,
         mode="offline_vlm",
-        model_name=args.api_model,
+        model_name=summary_model,
     )
     scene_map.metadata = dict(scene_map.metadata or {})
     scene_map.metadata["valuation_summary"] = summary
